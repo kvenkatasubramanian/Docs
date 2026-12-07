@@ -1,0 +1,5 @@
+artifacts/
+rec-recover.env
+# customer CA certificate: never commit it
+O1_G2_Certificate.pem
+*.pem

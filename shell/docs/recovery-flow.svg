@@ -57,7 +57,7 @@
   <g font-size="14" text-anchor="middle">
     <rect x="920" y="165" width="210" height="70" rx="10" fill="#ffffff" stroke="#ff8c1a" stroke-width="2"/>
     <text x="1025" y="195" font-weight="700" fill="#111827">recover-db</text>
-    <text x="1025" y="215" font-size="12" fill="#4b5563">list → confirm → AA config-only → recover all</text>
+    <text x="1025" y="215" font-size="12" fill="#4b5563">list → checks → confirm → recover db each → sync</text>
 
     <rect x="1310" y="165" width="160" height="70" rx="10" fill="#ffffff" stroke="#9aa3b2" stroke-width="2" stroke-dasharray="6 4"/>
     <text x="1390" y="195" font-weight="700" fill="#111827">validate</text>
@@ -95,12 +95,13 @@
     <text x="685" y="378" text-anchor="middle">    where the certificate is still missing</text>
     <text x="685" y="394" text-anchor="middle">6. rladmin cluster master set &lt;other node&gt;</text>
 
-    <text x="1025" y="282" text-anchor="middle">rladmin recover list (table with actions)</text>
-    <text x="1025" y="298" text-anchor="middle">missing-files stops here</text>
-    <text x="1025" y="322" text-anchor="middle">1. each Active-Active DB: recover db &lt;name&gt; only_configuration</text>
-    <text x="1025" y="338" text-anchor="middle">2. rladmin recover all for the rest (with data)</text>
-    <text x="1025" y="354" text-anchor="middle">3. wait: nothing left in recovery state</text>
-    <text x="1025" y="370" text-anchor="middle">4. rladmin status databases: all active</text>
+    <text x="1025" y="282" text-anchor="middle">rladmin recover list (table with the exact command per DB)</text>
+    <text x="1025" y="298" text-anchor="middle">missing-files, REAADB/crdb-cli mismatch, peer not answering: stop</text>
+    <text x="1025" y="314" text-anchor="middle">1. peers of each Active-Active DB probed from the pod</text>
+    <text x="1025" y="330" text-anchor="middle">2. each Active-Active DB: recover db &lt;name&gt; only_configuration</text>
+    <text x="1025" y="346" text-anchor="middle">3. each standard DB: recover db &lt;name&gt; (never recover all)</text>
+    <text x="1025" y="362" text-anchor="middle">4. wait: nothing in recovery state, status databases all active</text>
+    <text x="1025" y="378" text-anchor="middle">5. Active-Active sync verified (crdb-cli list, syncer state)</text>
     <text x="1025" y="394" text-anchor="middle" font-weight="700" fill="#b85c00">AA_DATA_BEARING: keep data (all peers were down)</text>
 
     <text x="1390" y="282" text-anchor="middle">keys / DBSIZE</text>
@@ -120,7 +121,7 @@
 
   <!-- footer -->
   <text x="750" y="524" text-anchor="middle" font-size="12.5" fill="#4b5563">
-    <tspan font-weight="700">all</tspan> = precheck → backup → confirm → recover-cluster → recover-db. Stops at the first failure. <tspan font-weight="700">--yes</tspan> skips the prompts for unattended runs.
+    <tspan font-weight="700">all</tspan> = precheck → backup → confirm → recover-cluster → recover-db. Stops at the first failure. <tspan font-weight="700">--yes</tspan> skips the prompts; <tspan font-weight="700">--dry-run</tspan> prints the exact commands and changes nothing.
   </text>
   <text x="750" y="544" text-anchor="middle" font-size="12.5" fill="#4b5563">Every run writes artifacts/&lt;run-id&gt;/ (report.md, backups, trusted_ca before/after copies). Nothing is deleted, no pod is force-deleted, the REC is never recreated.</text>
 </svg>

@@ -35,7 +35,9 @@ rl() {
   _ct "$RL_TIMEOUT" rladmin "$@"
 }
 
-# rl_long <rladmin args...>  (RL_RECOVER_TIMEOUT, for rladmin recover db)
+# rl_long <rladmin args...>  (RL_RECOVER_TIMEOUT, one `rladmin recover db <name>` at a time)
+# Exit code 124 means the in-container `timeout` killed the rladmin CLIENT; the recovery the cluster started
+# may still be running. Callers must say so instead of reporting a plain failure.
 rl_long() {
   rl_select_pod || return 1
   _ct "$RL_RECOVER_TIMEOUT" rladmin "$@"
@@ -188,6 +190,98 @@ crdb_names() {
   fi
 
   printf '%s\n' "$names" | sed '/^$/d' | sort -u
+}
+
+# -----------------------------------------------------------------------------
+# Active-Active helpers used by recover-db (peer check and sync verification)
+# -----------------------------------------------------------------------------
+
+# crdbcli_list  -> raw `crdb-cli crdb list` output (stdout), non-zero when the command failed
+crdbcli_list() {
+  rl_select_pod || return 1
+  _ct 20 crdb-cli crdb list 2>&1
+}
+
+# crdbcli_names <raw list>  -> database names (second column, header skipped)
+crdbcli_names() {
+  printf '%s\n' "$1" | awk 'NR > 1 && NF >= 2 && $1 ~ /^[0-9a-f-]+$/ && length($1) == 36 { print $2 }'
+}
+
+# crdb_guid <raw list> <name>  -> CRDB GUID of a database
+crdb_guid() {
+  printf '%s\n' "$1" | awk -v n="$2" 'NR > 1 && $2 == n { print $1; exit }'
+}
+
+# crdb_instance_urls <guid>  -> every participating cluster's API URL from `crdb-cli crdb get`
+# (the "url:" lines of the instances section; the local cluster is included and filtered by the caller)
+crdb_instance_urls() {
+  rl_select_pod || return 1
+  _ct 20 crdb-cli crdb get --crdb-guid "$1" 2>/dev/null \
+    | awk 'tolower($1) == "url:" { print $2 }' | sed '/^$/d' | sort -u
+}
+
+# local_cluster_name  -> this cluster's FQDN (REST /v1/cluster, then `rladmin info cluster`), empty if unknown
+local_cluster_name() {
+  local n
+  n="$(rest_query /v1/cluster '.name' '[d.get("name", "")]' 2>/dev/null || true)"
+  if [ -z "$n" ] && rl_select_pod; then
+    n="$(_ct 20 rladmin info cluster 2>/dev/null | awk 'tolower($1) == "name:" { print $2; exit }')"
+  fi
+  printf '%s' "$n" | tr -d '\r'
+}
+
+# peer_api_probe <https://fqdn:9443>  -> prints the HTTP status the peer's REST API answered with
+# (any answer, 401 included, means reachable); prints 000 when the connection failed or timed out.
+# Unauthenticated on purpose: no peer credentials are needed to tell "up" from "unreachable".
+peer_api_probe() {
+  rl_select_pod || return 1
+  local code
+  code="$(pod_exec "$RL_POD" sh -c 'curl -sk -o /dev/null -m "$1" -w "%{http_code}" "$0/v1/cluster" 2>/dev/null || echo 000' \
+            "${1%/}" "$PEER_PROBE_TIMEOUT" 2>/dev/null | tr -d '\r\n')"
+  printf '%s' "${code:-000}"
+}
+
+# rerc_table  -> one line per RedisEnterpriseRemoteCluster:
+#   "<name>\t<recName>\t<recNamespace>\t<apiFqdnUrl>\t<status.status>\t<status.local>"
+rerc_table() {
+  ocn get rerc -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.recName}{"\t"}{.spec.recNamespace}{"\t"}{.spec.apiFqdnUrl}{"\t"}{.status.status}{"\t"}{.status.local}{"\n"}{end}' 2>/dev/null \
+    | sed '/^$/d'
+}
+
+# reaadb_participants <name>  -> RERC names the Active-Active database participates in (empty if no REAADB)
+reaadb_participants() {
+  ocn get reaadb "$1" -o jsonpath='{.spec.participatingClusters[*].name}' 2>/dev/null | tr ' ' '\n' | sed '/^$/d'
+}
+
+# reaadb_status <name>  -> "<status.status>|<status.replicationStatus>" (empty when there is no REAADB)
+reaadb_status() {
+  ocn get reaadb "$1" -o jsonpath='{.status.status}{"|"}{.status.replicationStatus}' 2>/dev/null | tr -d '\r'
+}
+
+# bdb_crdt_sync <uid>  -> the database's crdt_sync field: enabled | disabled | paused | stopped (empty if unknown)
+bdb_crdt_sync() {
+  rest_query "/v1/bdbs/$1" '.crdt_sync // empty' '[d.get("crdt_sync", "")]' 2>/dev/null | head -1
+}
+
+# crdt_syncer_metric <uid> <metric>  -> worst (highest) value of a v1 Prometheus metric for that database,
+# read from https://localhost:8070/metrics inside the pod. Empty when the endpoint or the metric is unavailable.
+#   bdb_crdt_syncer_status: 0 = in-sync, 1 = syncing, 2 = out of sync
+#   bdb_crdt_syncer_ingress_bytes: incoming CRDB traffic (bytes/sec)
+crdt_syncer_metric() {
+  rl_select_pod || return 1
+  pod_exec "$RL_POD" env "METRIC=$2" "BDB=$1" bash -c '
+    command -v timeout >/dev/null 2>&1 && T="timeout 20" || T=""
+    $T curl -sk https://localhost:8070/metrics 2>/dev/null | awk -v m="$METRIC" -v uid="$BDB" '\''
+      index($0, m "{") == 1 && index($0, "bdb=\"" uid "\"") > 0 { v = $NF + 0; if (!seen || v > max) { max = v; seen = 1 } }
+      END { if (seen) print max }'\''' 2>/dev/null | tr -d '\r'
+}
+
+# sync_source_ingress_total <uid>  -> bytes received from the peers according to
+# GET /v1/bdbs/<uid>/sync_source_stats (all intervals summed); empty when unavailable
+sync_source_ingress_total() {
+  rest_query "/v1/bdbs/$1/sync_source_stats" \
+    '[.sync_source_stats[]?.intervals[]?.ingress_bytes] | add // 0' \
+    '[sum(i.get("ingress_bytes", 0) for s in d.get("sync_source_stats", []) for i in s.get("intervals", []))]' 2>/dev/null | head -1
 }
 
 # module_duplicates  -> lines "<module>: <v1>,<v2>" for modules loaded in more than one version

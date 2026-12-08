@@ -8,9 +8,10 @@
 #   ./rec-recover.sh precheck          read-only health check and verdict
 #   ./rec-recover.sh backup            archive CCS + database files from the pods
 #   ./rec-recover.sh recover-cluster   operator rebuilds the cluster      (asks for confirmation)
-#   ./rec-recover.sh recover-db        Active-Active config-only, then rladmin recover all, wait, all active
+#   ./rec-recover.sh recover-db        one rladmin recover db per database (Active-Active config-only), wait, verify
 #   ./rec-recover.sh all               all of the above in order
 #
+# Add --dry-run to any command to run the read-only checks and print the exact commands without changing anything.
 # Target cluster is detected from your `oc login` session. Nothing changes on the
 # cluster until you type the cluster name at the confirmation prompt (or pass --yes).
 # Requires on the workstation: bash >= 3.2, oc (logged in), tar, awk, sed, grep, base64.
@@ -38,11 +39,12 @@ ENV_FILE="${ENV_FILE:-$SCRIPT_ROOT/rec-recover.env}"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
 ASSUME_YES="${ASSUME_YES:-false}"
+DRY_RUN="${DRY_RUN:-false}"
 SUBCMD=""
 
 usage() {
   cat <<USAGE
-Usage: $0 <command> [--yes]
+Usage: $0 <command> [--yes] [--dry-run]
 
 Commands:
   precheck          Check the cluster and print a verdict. Read-only.
@@ -51,14 +53,18 @@ Commands:
                     Appends O1_G2_Certificate.pem (from the current directory or next to the script) to
                     /etc/opt/redislabs/trusted_ca.pem in each pod as it comes up during the rebuild, and
                     once more on every pod afterwards; each append is followed by supervisorctl restart all.
-  recover-db        Show the databases in recovery state and ask for confirmation. Then recover every
-                    Active-Active database configuration-only ('rladmin recover db <name> only_configuration',
-                    it syncs from its peers; AA_DATA_BEARING in rec-recover.env lists exceptions), run
-                    'rladmin recover all' for the rest, wait until every database is active.
+  recover-db        Show the databases in recovery state with the exact command each one gets, check that
+                    the Active-Active detection matches the REAADB objects and crdb-cli, probe the peers of
+                    every Active-Active database, ask for confirmation. Then one 'rladmin recover db <name>'
+                    per database: Active-Active ones configuration-only (they sync from their peers;
+                    AA_DATA_BEARING in rec-recover.env lists the ones that keep their data), standard ones
+                    with data. Waits until every database is active and verifies the Active-Active sync.
   all               precheck -> backup -> confirmation -> recover-cluster -> recover-db
 
 Options:
-  --yes             Do not prompt; accepts every confirmation. For unattended runs only.
+  --yes             Do not prompt; accepts every confirmation. For unattended runs only. With --yes the
+                    script refuses to recover an Active-Active database whose peer does not answer.
+  --dry-run         Run the read-only checks, print the plan and the exact commands, change nothing.
   -h, --help        This text.
 
 The target namespace and cluster are detected from the cluster you are logged in to with 'oc login'.
@@ -70,6 +76,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     precheck | backup | recover-cluster | recover-db | all) SUBCMD="$1" ;;
     --yes | -y) ASSUME_YES=true ;;
+    --dry-run | -n) DRY_RUN=true ;;
     -h | --help) usage; exit 0 ;;
     *)
       echo "unknown argument: $1" >&2
@@ -79,7 +86,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$SUBCMD" ] || { usage; exit 2; }
-export ASSUME_YES
+export ASSUME_YES DRY_RUN
 
 # -----------------------------------------------------------------------------
 # Libraries
@@ -110,8 +117,9 @@ esac
 
 printf '%s\n' "${C_BOLD}Redis Enterprise cluster recovery${C_RESET}  \
 ${C_DIM}command=${C_RESET}${C_BOLD}$SUBCMD${C_RESET}  \
-${C_DIM}namespace=${C_RESET}$NS  ${C_DIM}cluster=${C_RESET}$REC" >&2
-printf '%s [INFO ] command=%s ns=%s rec=%s\n' "$(_ts)" "$SUBCMD" "$NS" "$REC" >>"$LOG_FILE"
+${C_DIM}namespace=${C_RESET}$NS  ${C_DIM}cluster=${C_RESET}$REC\
+$([ "$DRY_RUN" = "true" ] && printf '  %s' "${C_BLUE}${C_BOLD}DRY RUN - nothing will be changed${C_RESET}")" >&2
+printf '%s [INFO ] command=%s ns=%s rec=%s dry_run=%s\n' "$(_ts)" "$SUBCMD" "$NS" "$REC" "$DRY_RUN" >>"$LOG_FILE"
 
 # -----------------------------------------------------------------------------
 # Dispatch
@@ -133,11 +141,17 @@ case "$SUBCMD" in
     fi
     phase_recover_cluster skip-precheck || { finalize_report "FAILED_CLUSTER_RECOVERY"; exit 1; }
     phase_recover_db                    || { finalize_report "FAILED_DB_RECOVERY"; exit 1; }
-    log "Recovery complete. Validate databases and application connectivity manually."
+    if [ "$DRY_RUN" = "true" ]; then
+      log "Dry run complete. Nothing was changed on the cluster."
+    else
+      log "Recovery complete. Validate databases and application connectivity manually."
+    fi
     ;;
 esac
 
-if [ "$rc" -eq 0 ]; then
+if [ "$DRY_RUN" = "true" ]; then
+  if [ "$rc" -eq 0 ]; then finalize_report "DRY_RUN"; else finalize_report "DRY_RUN_WITH_FINDINGS"; fi
+elif [ "$rc" -eq 0 ]; then
   finalize_report "COMPLETED"
 else
   finalize_report "COMPLETED_WITH_FINDINGS"

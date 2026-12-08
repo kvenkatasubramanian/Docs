@@ -171,8 +171,8 @@ phase_precheck() {
   if [ "$n_reaadb" -gt 0 ]; then
     report_add $P active-active WARN \
       "Active-Active databases present: $reaadb_names." \
-      "'recover-db' recovers them configuration-only first (they sync from their peers), then 'rladmin recover all' for the rest." \
-      "If ALL participants of one of them were down, list it in AA_DATA_BEARING so this instance keeps its data."
+      "'recover-db' probes their peers, then recovers each one configuration-only ('rladmin recover db <name> only_configuration', it syncs from the peers);" \
+      "standard databases get 'rladmin recover db <name>'. If ALL participants of one of them were down, list it in AA_DATA_BEARING so this instance keeps its data."
   fi
 
   # --- Modules (7.2.4-x limitation on old / manually uploaded modules) -----------

@@ -14,18 +14,21 @@ survive the pods.
    make things worse than they already are.
 3. **Rebuilds the cluster** by asking the Redis Enterprise operator to recover it. The operator recreates the
    pods on the same volumes, restores the cluster configuration from the CCS and rejoins the nodes.
-4. **Recovers every database** from its persistence files, one `rladmin recover db` at a time, handling
-   standard and Active-Active databases differently.
+4. **Recovers every database** from its persistence files, one `rladmin recover db` at a time: standard
+   databases with their data, Active-Active databases configuration-only so they sync from their peers, after
+   checking that those peers answer. Then it verifies that every Active-Active database is syncing.
 
-Nothing changes on the cluster until you type the cluster name at a confirmation prompt. Database and
-application validation afterwards is yours: check keys, TLS, authentication and client connectivity.
+Nothing changes on the cluster until you type the cluster name at a confirmation prompt. Add `--dry-run` to
+any command to see the exact commands it would run without changing anything. Database and application
+validation afterwards is yours: check keys, TLS, authentication and client connectivity.
 
 ```bash
 ./rec-recover.sh precheck          # read-only: is recovery needed? what would block it?
 ./rec-recover.sh backup            # archive CCS + database files from the pods
 ./rec-recover.sh recover-cluster   # operator rebuilds the cluster (asks you to confirm)
-./rec-recover.sh recover-db        # recover every database, standard and Active-Active
+./rec-recover.sh recover-db        # one rladmin recover db per database, standard and Active-Active
 ./rec-recover.sh all               # the four steps above in one go
+./rec-recover.sh all --dry-run     # preview: checks, plan and exact commands, nothing changed
 ```
 
 ## Recovery flow at a glance
@@ -46,7 +49,7 @@ The script only covers the situation it was written for. Check these before rely
 | The **original PVCs still exist** and are `Bound`. | The operator mounts them into the new pods. If the volumes are gone, this is a restore-from-external-backup scenario, which this script does not do. |
 | The **operator is running** and is the same version as before. | The operator performs the rebuild. The script never recreates the REC itself. |
 | The databases you want back had **persistence** (AOF or snapshot) configured. | A database without persistence is recovered empty, by design. |
-| For **Active-Active** databases you know whether the other participating clusters are up. | The script asks; the answer decides whether this instance gets its data back or syncs from the peers. |
+| For **Active-Active** databases the other participating clusters are up, or you know they are all down. | The script probes every peer from the pod. Peers up: this instance is recovered configuration-only and syncs from them. A peer that does not answer stops the run (with `--yes`) or asks you. All peers down: name the database in `AA_DATA_BEARING` on one cluster so that instance keeps its data. |
 | The failure is a **cluster** failure, not a single pod or node. | Single faults heal on their own. The precheck says `RECOVERY_NOT_NEEDED` in that case, and the script warns you before letting you override it. |
 
 ## Prerequisites on the workstation
@@ -54,6 +57,8 @@ The script only covers the situation it was written for. Check these before rely
 - `bash` 3.2 or later
 - `oc`, logged in (`oc login`) with access to the REC namespace, nodes and volumeattachments
 - `tar`, `awk`, `sed`, `grep`, `base64` (ship with macOS, Linux and Git for Windows)
+- for `recover-cluster` and `all`: the customer CA certificate `O1_G2_Certificate.pem` in the current directory
+  or next to the script (it is appended to `trusted_ca.pem` in every pod; both commands stop at once without it)
 
 No `jq`, no Python. Cluster objects are read with `oc -o jsonpath`; REST output is parsed inside the Redis pod.
 
@@ -127,20 +132,40 @@ settings file.
 
 ### `recover-db`  (changes the cluster)
 
-1. Runs `rladmin recover list` and shows the databases in recovery state as a table with the action each
-   one gets: Active-Active databases `recover db <name> only_configuration`, everything else `recover all`.
-2. Asks you to type the cluster name.
-3. **Active-Active first**: runs `rladmin recover db <name> only_configuration` for each Active-Active
-   database, one at a time. The instance comes back empty and syncs from the live peer clusters. Databases
-   named in `AA_DATA_BEARING` are skipped here and keep their data in the next step.
-4. Runs `rladmin recover all` for everything still in recovery state: the standard databases and any
-   `AA_DATA_BEARING` ones, from their persistence files. Skipped when nothing is left.
+1. Runs `rladmin recover list` and shows the databases in recovery state as a table with the **exact command**
+   each one gets: `rladmin recover db <name> only_configuration` for Active-Active databases,
+   `rladmin recover db <name>` for standard databases and for Active-Active databases named in
+   `AA_DATA_BEARING`. `rladmin recover all` is never used, so a database that appears later is never touched.
+2. **Checks the Active-Active detection** against the cluster objects. REAADB objects present but no
+   Active-Active database detected stops the command. Every Active-Active name in the plan must exist as a
+   REAADB or be listed by `crdb-cli crdb list`, and no standard name may be; a mismatch stops the command and
+   prints the commands used and their output. Remote clusters (RERC) without any Active-Active database only
+   warn.
+3. **Probes the peers** of every Active-Active database from the pod: each participating cluster (from the
+   REAADB and its RERC objects, or from `crdb-cli crdb get`) gets an HTTPS request to its REST API. Any answer
+   means reachable; no answer means the peer is down or unreachable from this cluster, which can be a network
+   problem. One line per peer is logged. A peer that does not answer stops the command with `--yes`, or asks
+   you interactively. A database in `AA_DATA_BEARING` whose peers do answer is also stopped, because
+   recovering it with data would push stale data into them.
+4. Asks you to type the cluster name.
+5. Runs **one `rladmin recover db` per database**, in this order: Active-Active configuration-only,
+   Active-Active from `AA_DATA_BEARING` with data, then the standard databases with data. Each command runs
+   under `RL_RECOVER_TIMEOUT`. An Active-Active failure stops the command at once; the exact command and its
+   full output are printed in a marked block. A standard failure is reported and the run continues; the
+   failed databases are listed at the end. If the timeout hits, the script says the recovery may still be
+   running inside the cluster, runs nothing else, and tells you what to watch before re-running.
    Every per-database line rladmin prints (`[<name> (db:<id>) recovery] Initiated.`, `... Completed`) goes
-   into the run log, and the full output of every command is saved as `recover-output.txt`, so any problem
-   can be traced to its database afterwards.
-5. Waits until `rladmin recover list` is empty and `rladmin status databases` reports every database
+   into the run log, and the full output of every command is saved as `recover-output.txt`.
+6. Waits until `rladmin recover list` is empty and `rladmin status databases` reports every database
    `active`, up to `RL_RECOVER_TIMEOUT`. One status row per recovered database is logged; any that is not
    `active`, or missing from the status, is a FAIL.
+7. **Verifies the Active-Active sync** of every recovered Active-Active database: it must be listed by
+   `crdb-cli crdb list`, the REAADB status is logged, and the syncer state is read from the database's
+   `crdt_sync` field, the `bdb_crdt_syncer_status` and `bdb_crdt_syncer_ingress_bytes` metrics, the
+   `sync_source_stats` REST call and the REAADB `replicationStatus`. In sync is a PASS. Syncing is a WARN
+   that ends the run with the instruction to **keep application clients off that database** until the sync
+   completes, repeated in the summary footer. A stopped syncer, or no syncer activity after
+   `AA_SYNC_TIMEOUT` (10 minutes by default), is a FAIL: "active but not syncing".
 
 Databases reporting `missing-files` stop the command before anything is recovered, with the checks to make.
 If nothing is in recovery state, the command only runs the status check.
@@ -149,24 +174,45 @@ If nothing is in recovery state, the command only runs the status check.
 
 `precheck` → `backup` → `recover-cluster` → `recover-db`, with the same prompts. Stops at the first failure.
 
+### `--dry-run`
+
+Works with every command. The read-only checks run, nothing is changed, no confirmation is asked, and every
+command that would have changed the cluster is printed as a blue `DRY` line:
+
+- `backup --dry-run`: the size estimate and the free-space check; no archive is written.
+- `recover-cluster --dry-run`: the precheck and verdict, the `oc patch` command, the current state of
+  `trusted_ca.pem` in each reachable pod with the append and restart commands, and the `rladmin cluster master
+  set` target.
+- `recover-db --dry-run`: the plan table, the detection cross-check, the peer probes, and one line per
+  `rladmin recover db` command.
+- `all --dry-run`: all of the above. On a cluster that is down, the database plan cannot be previewed until
+  the cluster is rebuilt; the script says so instead of failing.
+
+```bash
+./rec-recover.sh all --dry-run
+```
+
 ## Active-Active databases
 
 An Active-Active database has an instance on each participating cluster. Recovering this cluster's instance
 from its local persistence files would merge stale data back into the peers, so the Redis documentation
 recommends configuration-only recovery whenever the other participating clusters are still up. That is what
-`recover-db` does by default, interactively and with `--yes`.
+`recover-db` does by default, interactively and with `--yes`, after probing that the peers answer.
 
 | Situation | What `recover-db` does |
 |---|---|
-| The other participating clusters are **up** (the normal case) | `rladmin recover db <name> only_configuration`. The instance comes back empty and syncs from the peers. Nothing to configure. |
-| **All** participating clusters were down | List the database in `AA_DATA_BEARING` in the settings file on **one** cluster only. That instance is recovered with its data by `rladmin recover all`; recover it configuration-only everywhere else. |
+| The other participating clusters **answer** (the normal case) | `rladmin recover db <name> only_configuration`. The instance comes back empty and syncs from the peers. Nothing to configure. Afterwards the sync is verified. |
+| A peer does **not answer** | With `--yes`: stops before any database is recovered. Interactively: asks whether to continue configuration-only (only if you know the peer is up and merely unreachable from here). |
+| **All** participating clusters were down | List the database in `AA_DATA_BEARING` in the settings file on **one** cluster only. That instance is recovered with its data by `rladmin recover db <name>`; recover it configuration-only everywhere else. If a peer of such a database does answer, the script stops (or asks). |
 
-The precheck warns when Active-Active databases are present, and the plan table shows the action per database
+The precheck warns when Active-Active databases are present, and the plan table shows the command per database
 before you confirm.
 
 ## Unattended runs
 
-`--yes` skips every prompt; every confirmation is accepted.
+`--yes` skips every prompt; every confirmation is accepted. The two Active-Active safeguards cannot be
+accepted automatically: a configuration-only database whose peer does not answer, or an `AA_DATA_BEARING`
+database whose peer does answer, stops an unattended run before anything is recovered.
 
 ```bash
 ./rec-recover.sh all --yes
@@ -177,21 +223,27 @@ before you confirm.
 Optional. Copy `rec-recover.env.example` to `rec-recover.env` next to the script. It documents every
 setting: pinning a cluster, the customer CA certificate file and the `trusted_ca.pem` path in the pods, the
 master switch after recovery, Active-Active databases that must keep their data, where to write backups,
-and timeouts for very large databases.
+the per-database recovery timeout, the Active-Active sync wait and the peer probe timeout.
 
 ## Output
 
-Colour-coded status lines (green PASS, orange WARN, red FAIL), a banner per phase, a verdict box and a
-summary footer. Colour turns off when output is not a terminal or with `NO_COLOR=1`. Each run writes
-`artifacts/<run>/` with `report.md`, `report.tsv`, `run.log`, raw `rladmin` output, `rec-spec.yaml` (a copy
-of the REC for manual recreation), `trusted_ca/` with each pod's `trusted_ca.pem` before and after the
-certificate was appended, the database plan and the backup archives.
+Colour-coded status lines (green PASS, orange WARN, red FAIL, blue DRY for commands a dry run would have
+run), a banner per phase, a verdict box and a summary footer that repeats anything you must still do, such
+as keeping clients off a database that is still syncing. Colour turns off when output is not a terminal or
+with `NO_COLOR=1`. Each run writes `artifacts/<run>/` with `report.md`, `report.tsv`, `run.log`, raw
+`rladmin` output, `rec-spec.yaml` (a copy of the REC for manual recreation), `trusted_ca/` with each pod's
+`trusted_ca.pem` before and after the certificate was appended, the database plan, `crdb-list.txt` before and
+`post-crdb-list.txt` after the recovery, `recover-output.txt` with every rladmin recover command and its
+output, and the backup archives.
 
 ## Safety rules
 
 - Read-only until you confirm; `recover-cluster` and `recover-db` need the cluster name typed, or `--yes`.
+- `--dry-run` never changes anything and never asks.
 - The precheck runs again inside `recover-cluster`; `BLOCKED` refuses to continue.
 - Nothing is ever deleted: no PVCs, no VolumeAttachments, no force-deleted pods. The REC is never recreated.
+- `rladmin recover all` is never used; every database is recovered by name, Active-Active ones only after
+  their peers were probed, and an Active-Active failure stops the run.
 - Every `rladmin` call runs under an in-container timeout.
 
 

@@ -23,10 +23,12 @@ RECOVERY_PATH="${RECOVERY_PATH:-}"             # non-default path for rladmin no
 
 # Timeouts (seconds)
 RL_TIMEOUT="${RL_TIMEOUT:-30}"                 # rladmin status etc., applied inside the container
-RL_RECOVER_TIMEOUT="${RL_RECOVER_TIMEOUT:-3600}" # rladmin recover db
+RL_RECOVER_TIMEOUT="${RL_RECOVER_TIMEOUT:-3600}" # each `rladmin recover db <name>` (per database)
 TIMEOUT_REC="${TIMEOUT_REC:-1800}"             # REC -> Running
 TIMEOUT_POD="${TIMEOUT_POD:-900}"              # each pod -> Ready
 POLL_INTERVAL="${POLL_INTERVAL:-15}"
+AA_SYNC_TIMEOUT="${AA_SYNC_TIMEOUT:-600}"      # recover-db: wait this long for a recovered Active-Active database to show syncer activity
+PEER_PROBE_TIMEOUT="${PEER_PROBE_TIMEOUT:-10}" # recover-db: HTTPS probe of each peer cluster's API from the pod
 
 # Backup
 BACKUP_MAX_BYTES="${BACKUP_MAX_BYTES:-21474836480}" # skip per-pod DB archive above 20 GiB
@@ -44,12 +46,14 @@ NEW_MASTER_NODE="${NEW_MASTER_NODE:-}"                   # node id to promote; e
 
 # Behaviour
 ASSUME_YES="${ASSUME_YES:-false}"              # --yes: no prompts
+DRY_RUN="${DRY_RUN:-false}"                    # --dry-run: read-only checks, print the exact commands, change nothing
 ALLOW_UNBACKED="${ALLOW_UNBACKED:-false}"      # continue even if the backup step could not archive everything
 STRICT_MODULES="${STRICT_MODULES:-false}"      # treat duplicate module versions as blocking
 
-# Active-Active (CRDB) databases in recover-db: every one is recovered configuration-only first (its data
-# syncs back from the live peer clusters). Name here, comma-separated, the ones whose participants were ALL
-# down, so this cluster's instance is recovered WITH its data by `rladmin recover all` instead.
+# Active-Active (CRDB) databases in recover-db: every one is recovered configuration-only
+# (`rladmin recover db <name> only_configuration`; its data syncs back from the live peer clusters). Name
+# here, comma-separated, the ones whose participants were ALL down, so this cluster's instance is recovered
+# WITH its data (`rladmin recover db <name>`) instead.
 AA_DATA_BEARING="${AA_DATA_BEARING:-}"
 
 # Artifacts
@@ -100,9 +104,9 @@ setup_colors() {
 
   case "${LC_ALL:-}${LC_CTYPE:-}${LANG:-}" in
     *UTF-8* | *utf8* | *UTF8*)
-      S_OK="✔" S_FAIL="✖" S_WARN="⚠" S_INFO="●" S_SKIP="○" S_BAR="━" ;;
+      S_OK="✔" S_FAIL="✖" S_WARN="⚠" S_INFO="●" S_SKIP="○" S_DRY="▶" S_BAR="━" ;;
     *)
-      S_OK="+" S_FAIL="x" S_WARN="!" S_INFO="*" S_SKIP="-" S_BAR="=" ;;
+      S_OK="+" S_FAIL="x" S_WARN="!" S_INFO="*" S_SKIP="-" S_DRY=">" S_BAR="=" ;;
   esac
 }
 setup_colors
@@ -218,7 +222,8 @@ require_cmd() {
 # Findings and report
 # -----------------------------------------------------------------------------
 
-# report_add <phase> <check> <PASS|WARN|FAIL|INFO|SKIP> <message...>
+# report_add <phase> <check> <PASS|WARN|FAIL|INFO|SKIP|DRY> <message...>
+#   DRY = a command that --dry-run would have run; nothing was changed.
 report_add() {
   local phase="$1" check="$2" status="$3"
   shift 3
@@ -235,6 +240,7 @@ report_add() {
     WARN) col="$C_ORANGE" sym="$S_WARN" ;;
     FAIL) col="$C_RED"    sym="$S_FAIL" ;;
     SKIP) col="$C_DIM"    sym="$S_SKIP" ;;
+    DRY)  col="$C_BLUE"   sym="$S_DRY" ;;
     *)    col="$C_CYAN"   sym="$S_INFO" ;;
   esac
 
@@ -248,6 +254,40 @@ report_add() {
 # report_count <status>
 report_count() {
   awk -F'\t' -v s="$1" '$4 == s { n++ } END { print n + 0 }' "$REPORT_TSV" 2>/dev/null || echo 0
+}
+
+# dry_run_cmd <phase> <check> <command...>  - what --dry-run would run, as one DRY line (the command verbatim)
+dry_run_cmd() {
+  local phase="$1" check="$2"
+  shift 2
+  report_add "$phase" "$check" DRY "would run: $*"
+}
+
+# show_command_failure <title> <command> <output>  - the exact command and its full output, in a marked block
+# on the terminal and in run.log, so it can be pasted into a ticket as is.
+show_command_failure() {
+  local title="$1" cmd="$2" out="$3" width
+  width="$(_cols)"
+  {
+    printf '\n%s%s%s\n' "$C_RED" "$(_repeat "$width" "$S_BAR")" "$C_RESET"
+    printf '  %s%s%s\n' "${C_RED}${C_BOLD}" "$title" "$C_RESET"
+    printf '  %scommand:%s  %s\n' "$C_BOLD" "$C_RESET" "$cmd"
+    printf '  %soutput:%s\n' "$C_BOLD" "$C_RESET"
+    printf '%s\n' "${out:-(no output)}" | sed 's/^/    /'
+    printf '%s%s%s\n\n' "$C_RED" "$(_repeat "$width" "$S_BAR")" "$C_RESET"
+  } >&2
+  {
+    printf '%s [ERROR] %s\n' "$(_ts)" "$title"
+    printf '  command: %s\n' "$cmd"
+    printf '%s\n' "${out:-(no output)}" | sed 's/^/  | /'
+  } >>"$LOG_FILE"
+}
+
+# Notes that must reach the operator at the very end (printed inside the SUMMARY footer).
+SUMMARY_NOTES=""
+summary_note() {
+  SUMMARY_NOTES="${SUMMARY_NOTES}${SUMMARY_NOTES:+
+}$*"
 }
 
 # finalize_report <overall label>  - writes report.md and prints the summary footer
@@ -275,8 +315,8 @@ finalize_report() {
 
   local ocol
   case "$overall" in
-    COMPLETED | PRECHECK_ONLY)                 ocol="$C_GREEN" ;;
-    COMPLETED_WITH_FINDINGS | STOPPED_AT_BACKUP) ocol="$C_ORANGE" ;;
+    COMPLETED | PRECHECK_ONLY | DRY_RUN)       ocol="$C_GREEN" ;;
+    COMPLETED_WITH_FINDINGS | STOPPED_AT_BACKUP | DRY_RUN_WITH_FINDINGS) ocol="$C_ORANGE" ;;
     *)                                         ocol="$C_RED" ;;
   esac
 
@@ -287,9 +327,15 @@ finalize_report() {
       "$C_GREEN" "$S_OK" "$np" "$C_RESET" \
       "$C_ORANGE" "$S_WARN" "$nw" "$C_RESET" \
       "$C_RED" "$S_FAIL" "$nf" "$C_RESET"
+    if [ -n "$SUMMARY_NOTES" ]; then
+      printf '\n'
+      printf '%s\n' "$SUMMARY_NOTES" | sed "s/^/  ${C_ORANGE}${S_WARN} /; s/\$/${C_RESET}/"
+      printf '\n'
+    fi
     printf '  %sreport%s   %s\n' "$C_DIM" "$C_RESET" "$REPORT_MD"
     printf '%s\n' "${C_DIM}$(_repeat "$(_cols)" "$S_BAR")${C_RESET}"
   } >&2
+  [ -n "$SUMMARY_NOTES" ] && printf '%s\n' "$SUMMARY_NOTES" | sed "s/^/$(_ts) [NOTE ] /" >>"$LOG_FILE"
   printf '%s [INFO ] report written: %s\n' "$(_ts)" "$REPORT_MD" >>"$LOG_FILE"
 }
 

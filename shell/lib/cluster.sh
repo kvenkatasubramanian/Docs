@@ -226,8 +226,49 @@ _wait_node_ok() {
   return 1
 }
 
+# _dry_run_recover_cluster  - the exact commands recover-cluster would run, plus the current state of
+# trusted_ca.pem in every reachable pod. Changes nothing.
+_dry_run_recover_cluster() {
+  local P=recover-cluster pod nodes i current target state
+  dry_run_cmd $P patch "oc -n $NS patch rec $REC --type merge --patch '{\"spec\":{\"clusterRecovery\":true}}'"
+  report_add $P rec-state DRY "then: wait until rec/$REC is Running and spec.clusterRecovery is cleared (up to ${TIMEOUT_REC}s), then until every pod is Ready (up to ${TIMEOUT_POD}s each)"
+  nodes="$(rec_field '.spec.nodes')"; nodes="${nodes:-3}"
+  i=0
+  while [ "$i" -lt "$nodes" ]; do
+    pod="${REC}-${i}"
+    if ! pod_exec "$pod" true >/dev/null 2>&1; then
+      state="not reachable now"
+    elif ! _pod_file_exists "$pod" "$TRUSTED_CA_PATH"; then
+      state="$TRUSTED_CA_PATH missing now"
+    elif _pod_has_cert "$pod"; then
+      state="already contains the certificate"
+    else
+      state="certificate not in $TRUSTED_CA_PATH yet"
+    fi
+    report_add $P "$pod" INFO "$state"
+    dry_run_cmd $P "$pod" "oc -n $NS exec -i $pod -c $REDIS_CONTAINER -- sh -c 'cat >> $TRUSTED_CA_PATH' < $CA_CERT_PATH   # as the pod comes up during the rebuild, and again after it, unless the certificate is already there"
+    [ "$RESTART_AFTER_RESTORE" = "true" ] && dry_run_cmd $P "$pod-restart" "oc -n $NS exec $pod -c $REDIS_CONTAINER -- supervisorctl restart all   # right after each append"
+    i=$((i + 1))
+  done
+  report_add $P validate DRY "then: rladmin status (every node OK, no running actions)"
+  if [ "$SWITCH_MASTER" = "true" ]; then
+    RL_POD=""
+    current="$(rl_master_node_id 2>/dev/null || true)"
+    if [ -n "$NEW_MASTER_NODE" ]; then
+      target="$NEW_MASTER_NODE"
+    elif [ -n "$current" ]; then
+      target="$(rl_status_nodes | awk -F'|' -v cur="node:$current" '$4 == "OK" && $1 != cur { sub(/^node:/, "", $1); print $1 }' | sort -n | head -1)"
+    fi
+    dry_run_cmd $P master "rladmin cluster master set ${target:-<lowest healthy node that is not the master>}   # current master: node:${current:-? (cluster not answering now)}; confirmed afterwards via the ROLE column"
+  else
+    report_add $P master SKIP "SWITCH_MASTER=false; master left as is"
+  fi
+  report_add $P dry-run INFO "dry run: the cluster was not touched"
+}
+
 # phase_recover_cluster [skip-precheck]
 #   Re-runs the precheck (unless 'all' just did), then asks for confirmation before patching.
+#   With --dry-run it stops after the precheck and prints the exact commands instead.
 phase_recover_cluster() {
   local P=recover-cluster
 
@@ -237,6 +278,15 @@ phase_recover_cluster() {
 
   phase_banner "RECOVER CLUSTER" \
     "Steps 6-7 - patch clusterRecovery=true, append the certificate to trusted_ca.pem as pods come up, wait for Running + flag cleared, pods Ready  (CHANGES THE CLUSTER)"
+
+  case "$PRECHECK_VERDICT" in
+    RECOVERY_RECOMMENDED | RECOVERY_NOT_NEEDED) ;;
+    *) die "precheck verdict is $PRECHECK_VERDICT; cluster recovery refused." ;;
+  esac
+  if [ "$DRY_RUN" = "true" ]; then
+    _dry_run_recover_cluster
+    return 0
+  fi
 
   case "$PRECHECK_VERDICT" in
     RECOVERY_RECOMMENDED)
@@ -249,8 +299,6 @@ phase_recover_cluster() {
         "Precheck verdict: ${C_GREEN}${C_BOLD}RECOVERY_NOT_NEEDED${C_RESET}" \
         "${C_RED}A recovery on a healthy cluster causes an unnecessary outage.${C_RESET}" \
         "Continue only if you are certain quorum is lost and the operator cannot heal it." ;;
-    *)
-      die "precheck verdict is $PRECHECK_VERDICT; cluster recovery refused." ;;
   esac
 
   local nodes

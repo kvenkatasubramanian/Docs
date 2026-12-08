@@ -72,6 +72,10 @@ phase_backup() {
   elif [ "$total" -gt $((free * 8 / 10)) ]; then
     report_add $P space-estimate WARN "backup would use more than 80% of the free space under $ARTIFACT_ROOT"
   fi
+  if [ "$DRY_RUN" = "true" ]; then
+    report_add $P dry-run DRY "would archive $PERSIST_ROOT/$(dirname "$CCS_FILE") from $p0_est and $dbdir_est from every reachable pod into $bdir (tar czf over oc exec, SHA256SUMS manifest); nothing written"
+    return 0
+  fi
 
   # --- CCS (once, from the first reachable pod) ---------------------------------
   local p0 ccs_path disc

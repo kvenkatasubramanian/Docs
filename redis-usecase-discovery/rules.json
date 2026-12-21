@@ -1,0 +1,18 @@
+{
+ "Rate limiting":["ratelimit ratelimiter throttle quota","string hash zset","short"],
+ "Session management":["session sessions sess","string hash json","expires"],
+ "Ranking":["leaderboard leaderboardglobal ranking ranks","zset","any"],
+ "Caching":["cache cached caches","string hash json","expires"],
+ "OTP":["otp","string hash","short"],
+ "Authentication":["token tokens jwt","string hash","expires"],
+ "Shopping cart":["cart basket","hash json string","any"],
+ "Locking":["lock mutex","string","short"],
+ "Queue":["queue jobs","list zset stream","any"],
+ "Events":["events stream","stream","any"],
+ "Counters":["counter counters","string hash","any"],
+ "Membership":["members membership","set","any"],
+ "Geospatial":["geo locations","zset","any"],
+ "Idempotency":["idempotency dedup","string hash set","expires"],
+ "Profile":["profile profiles","hash json","any"],
+ "Vector search":["embedding embeddings vector","hash json","any"]
+}

@@ -1,0 +1,6 @@
+{
+  "password-db": {"password_env":"PASSWORD_DB_PASS"},
+  "mtls-db": {"cacert":"certs/demo-ca.crt","cert":"certs/client.crt","key":"certs/client.key","password_env":null},
+  "ca-password-db": {"cacert":"certs/demo-ca.crt","password_env":"CACHE_DB_PASS"},
+  "mtls-password-db": {"cacert":"certs/demo-ca.crt","cert":"certs/other.crt","key":"certs/other.key","user":"reader","password_env":"SECURE_DB_PASS"}
+}

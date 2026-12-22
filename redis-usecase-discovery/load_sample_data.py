@@ -88,7 +88,6 @@ def main():
     for flag in ('host','cacert','cert','key','db-user','usecase'):
         p.add_argument('--'+flag)
     p.add_argument('--db-port',type=int,default=443)
-    p.add_argument('--sni',metavar='DNS_NAME',help='TLS server name for SNI and certificate verification (defaults to --host)')
     p.add_argument('--sample-keys',type=int,default=1000)
     p.add_argument('--ttl',type=int,default=3600,help='Expiration in seconds for every new key (default 3600)')
     p.add_argument('--list-usecases',action='store_true')
@@ -134,7 +133,7 @@ def main():
         p.error('--db-user requires a password')
     done=0
     try:
-        with socket.create_connection((a.host,a.db_port),timeout=10) as raw, ctx.wrap_socket(raw,server_hostname=a.sni or a.host) as sock, sock.makefile('rb') as f:
+        with socket.create_connection((a.host,a.db_port),timeout=10) as raw, ctx.wrap_socket(raw,server_hostname=a.host) as sock, sock.makefile('rb') as f:
             if password:
                 sock.sendall(encode(('AUTH',a.db_user,password) if a.db_user else ('AUTH',password)))
                 reply=read(f)

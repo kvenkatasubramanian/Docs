@@ -1,7 +1,6 @@
-from urllib.parse import urlsplit
+"""Sample one Redis database over TLS and report likely use cases."""
 import inspect as introspection
-"""Bounded Redis Enterprise metadata inventory. Python 3.9+."""
-import hashlib, argparse, base64, csv, getpass, html, http.client, json, os, re, socket, ssl, sys, time
+import hashlib, argparse, csv, html, os, re, socket, ssl, sys, time
 from collections import Counter
 from pathlib import Path
 
@@ -159,120 +158,37 @@ def sample(c,a,rules,rows,issues,meta):
             time.sleep(min(a.delay,max(0,c.end-time.monotonic())))
     return 'empty' if not n else 'complete' if sum(rows.values())==target else 'draw_limit'
 
-def inventory(a):
-    if a.host:
-        return [dict(name=a.host,uid='direct',host=a.host,port=a.db_port,mode='direct')]
-    try:
-        u=urlsplit(a.cluster if '://' in a.cluster else 'https://'+a.cluster)
-        if u.scheme!='https' or not u.hostname or u.username is not None or u.query or u.fragment or any(ch.isspace() for ch in a.cluster):
-            raise ValueError
-        if u.port is not None and a.port is not None and u.port!=a.port:
-            raise Failure('Conflicting URL port and --port')
-        a.cluster=u.hostname
-        a.port=u.port if u.port is not None else a.port or 443
-        path=u.path.rstrip('/')
-        if not path.endswith('/v1/bdbs'):
-            path+='/bdbs' if path.endswith('/v1') else '/v1/bdbs'
-    except ValueError:
-        raise Failure('Expected an HTTPS API URL or hostname without credentials or query parameters.')
-    try:
-        socket.getaddrinfo(a.cluster,a.port,type=socket.SOCK_STREAM)
-    except socket.gaierror as e:
-        raise Failure(f'Cluster API DNS lookup failed for {a.cluster!r} on port {a.port} ({e.strerror}). Check management hostname, VPN and DNS.') from None
-    password=a.clusterpassword or os.getenv('API_PASS') or getpass.getpass('Cluster API password: ')
-    auth=base64.b64encode((a.username+':'+password).encode()).decode()
-    api_ctx=ssl.create_default_context(cafile=a.api_ca)
-    if a.cacert and not a.api_ca:
-        api_ctx.load_verify_locations(cafile=a.cacert)
-    conn=http.client.HTTPSConnection(a.cluster,a.port,timeout=10,context=api_ctx)
-    try:
-        conn.request('GET',path,headers={'Authorization':'Basic '+auth})
-        r=conn.getresponse()
-        if r.status!=200:
-            raise Failure('inventory_HTTP_'+str(r.status))
-        data=json.load(r)
-    except socket.gaierror:
-        raise Failure(f'Cluster API DNS lookup failed for {a.cluster!r}. Check VPN and DNS.') from None
-    except ssl.SSLCertVerificationError as e:
-        raise Failure(f'Cluster API certificate verification failed for {a.cluster}:{a.port} ({e.verify_message}). Check hostname and management CA.') from None
-    except OSError as e:
-        raise Failure(f'Cluster API connection to {a.cluster}:{a.port} failed ({type(e).__name__}). Check API port and network access.') from None
-    finally:
-        conn.close()
-    result=[]
-    for d in data:
-        name=d['name']
-        if a.database and name not in a.database:
-            continue
-        ep=next((e for e in d.get('endpoints') or [] if e.get('dns_name')), {})
-        result.append(dict(name=name,uid=d['uid'],host=ep.get('dns_name'),port=ep.get('port') or d.get('port'),
-            mode='Active-Active' if d.get('crdt') or d.get('crdt_guid') else 'Standard',
-            memory_limit=d.get('memory_size'),eviction=d.get('eviction_policy'),persistence=d.get('data_persistence'),shards=d.get('shards_count')))
-    if not result or set(a.database)-{x['name'] for x in result}:
-        raise Failure('empty_inventory_or_unknown_database')
-    return result
-
-def profile(a,cfg,password):
-    if not isinstance(cfg,dict) or set(cfg)-set('host port tls cacert cert key password_env user'.split()):
-        raise Failure('invalid_database_profile')
-    tls=cfg.get('tls',not a.plain and os.getenv('REDIS_USE_SSL')!='0')
-    if type(tls)!=bool:
-        raise Failure('tls_requires_boolean')
-    cert,key=(cfg.get('cert'),cfg.get('key')) if 'cert' in cfg or 'key' in cfg else (a.cert,a.key) if tls else (None,None)
-    ca=cfg.get('cacert',a.cacert if tls else None)
-    if bool(cert)!=bool(key) or (not tls and (cert or ca)):
-        raise Failure('invalid_tls_settings')
-    if 'password_env' in cfg:
-        env=cfg['password_env']
-        if env is not None and (not isinstance(env,str) or not os.getenv(env)):
-            raise Failure('database_password_variable_missing')
-        password=os.getenv(env) if env else None
-    user=cfg.get('user',a.db_user if password or 'password_env' not in cfg else None)
-    return argparse.Namespace(host=None,db_port=None,db_user=user,cacert=ca,cert=cert,key=key,
-                              plain=not tls,relax_x509_strict=a.relax_x509_strict and tls),password
-
 def build_redis_client(a, redis, password):
     config=dict(host=a.host,port=a.db_port,decode_responses=False,
                 socket_timeout=10,socket_connect_timeout=10)
     if password:
         config['password']=password
-    if a.db_user and (password or a.db_user!='default'):
-        config['username']=a.db_user
     files={'ssl_ca_certs':a.cacert,'ssl_certfile':a.cert,'ssl_keyfile':a.key}
-    if a.plain:
-        print('Warning: unencrypted database connection',file=sys.stderr)
-    else:
-        config.update(ssl=True,ssl_cert_reqs='required',ssl_check_hostname=True)
-        for name,value in files.items():
-            if value:
-                if not Path(value).is_file():
-                    raise Failure(f'Cannot find {name} file: {value}')
-                config[name]=value
-        strict=os.getenv('REDIS_SSL_STRICT','')
-        if strict not in ('','0','1'):
-            raise Failure('REDIS_SSL_STRICT must be 0 or 1')
-        if a.relax_x509_strict and strict=='1':
-            raise Failure('Conflicting strict verification settings')
-        flag=getattr(ssl,'VERIFY_X509_STRICT',None)
-        if flag and (a.relax_x509_strict or strict=='0'):
-            if 'ssl_exclude_verify_flags' in introspection.signature(redis.connection.SSLConnection.__init__).parameters:
-                config['ssl_exclude_verify_flags']=[flag]
-            elif ssl.create_default_context().verify_flags & flag:
-                raise Failure('Upgrade redis-py for ssl_exclude_verify_flags support: python -m pip install --upgrade redis')
+    config.update(ssl=True,ssl_cert_reqs='required',ssl_check_hostname=True)
+    for name,value in files.items():
+        if value:
+            if not Path(value).is_file():
+                raise Failure(f'Cannot find {name} file: {value}')
+            config[name]=value
+    strict=os.getenv('REDIS_SSL_STRICT','')
+    if strict not in ('','0','1'):
+        raise Failure('REDIS_SSL_STRICT must be 0 or 1')
+    if a.relax_x509_strict and strict=='1':
+        raise Failure('Conflicting strict verification settings')
+    flag=getattr(ssl,'VERIFY_X509_STRICT',None)
+    if flag and (a.relax_x509_strict or strict=='0'):
+        if 'ssl_exclude_verify_flags' in introspection.signature(redis.connection.SSLConnection.__init__).parameters:
+            config['ssl_exclude_verify_flags']=[flag]
+        elif ssl.create_default_context().verify_flags & flag:
+            raise Failure('Upgrade redis-py for ssl_exclude_verify_flags support: python -m pip install --upgrade redis')
     return redis.Redis(**config)
 
 
-def run_db(a,d,cfg,password,rules,rows,issues):
+def run_db(a,d,password,rules,rows,issues):
     import redis
     import redis.connection
-    opts,pw=profile(a,cfg,password)
-    opts.host=cfg.get('host',d['host'])
-    port=cfg.get('port',d['port'])
-    if not opts.host or not port:
-        raise Failure('endpoint_override_required')
-    opts.db_port=int(port)
     try:
-        with build_redis_client(opts,redis,pw) as db:
+        with build_redis_client(a,redis,password) as db:
             if not db.ping():
                 raise Failure('PING failed')
             if a.ping_only:
@@ -371,75 +287,34 @@ def report(out,tables,errors):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    group=p.add_mutually_exclusive_group()
-    group.add_argument('--host')
-    group.add_argument('--cluster')
-    for flag in ('username','cacert','cert','key','db-user','overrides'):
-        p.add_argument('--'+flag)
-    p.add_argument('--clusterpassword',help='API password only. Omit to use API_PASS or hidden prompt.')
-    p.add_argument('--db-config',help='JSON database profiles. Only listed databases are contacted.')
-    p.add_argument('--api-ca',help='Override management trust (default system trust plus --cacert).')
-    p.add_argument('--database',action='append',default=[])
-    p.add_argument('--lengths',action='store_true',help='Also measure string bytes or collection entry counts. Off by default.')
-    p.add_argument('--rules',help='Custom rules JSON. Defaults to adjacent rules.json or built-in rules.')
-    p.add_argument('--output',default='reports-'+time.strftime('%Y%m%d-%H%M%S'))
-    p.add_argument('--port',type=int,default=None,help='Cluster REST API port (default 443).')
-    p.add_argument('--db-port',type=int,help='Direct --host port (default 443).')
-    p.add_argument('--batch-size',type=int,default=10,help='Random key draws per batch (default 10, max 100).')
-    p.add_argument('--sample-size',type=int,default=100,help='Target unique usable keys per database (default 100, max 5000).')
-    p.add_argument('--max-ops',type=int,default=50,help='Average Redis commands per second to target (default 50, bursts possible).')
-    p.add_argument('--max-duration',type=int,default=300,help='Sampling time budget per database in seconds (default 300).')
-    p.add_argument('--delay',type=float,default=.25,help='Pause between sampling batches in seconds (default 0.25).')
-    p.add_argument('--no-progress',action='store_true',help='Suppress live sampling progress.')
-    p.add_argument('--ping-only',action='store_true',help='Test each connection without sampling or writing reports')
-    p.add_argument('--ask-password',action='store_true',help='Prompt for the shared database password')
-    p.add_argument('--plain',action='store_true',help='Use unencrypted database connections')
-    p.add_argument('--relax-x509-strict',action='store_true',help='Legacy database CA compatibility')
+    conn=p.add_argument_group('Database connection')
+    conn.add_argument('--host',default=os.getenv('REDIS_HOST'),help='Redis database hostname')
+    conn.add_argument('--db-port',type=int,default=os.getenv('REDIS_PORT') or 443,help='Database port (default 443)')
+    conn.add_argument('--cacert',default=os.getenv('REDIS_CA_CERT'),help='Trusted CA certificate')
+    conn.add_argument('--cert',default=os.getenv('REDIS_CLIENT_CERT'),help='Client certificate')
+    conn.add_argument('--key',default=os.getenv('REDIS_CLIENT_KEY'),help='Client private key')
+    conn.add_argument('--relax-x509-strict',action='store_true',help='Legacy CA compatibility for error 92')
+    group=p.add_argument_group('Sampling')
+    group.add_argument('--sample-size',type=int,default=100,help='Target unique keys (default 100, maximum 5000)')
+    group.add_argument('--batch-size',type=int,default=10,help='Random draws per batch (default 10, maximum 100)')
+    group.add_argument('--max-ops',type=int,default=50,help='Target Redis commands per second (default 50)')
+    group.add_argument('--delay',type=float,default=.25,help='Seconds between batches (default 0.25)')
+    group.add_argument('--max-duration',type=int,default=300,help='Sampling budget in seconds (default 300)')
+    group.add_argument('--lengths',action='store_true',help='Include string sizes and collection lengths')
+    p.add_argument_group('Reporting').add_argument('--output',default='reports-'+time.strftime('%Y%m%d-%H%M%S'),help='New report directory')
+    p.add_argument_group('Utilities').add_argument('--ping-only',action='store_true',help='Test connectivity without sampling or creating reports')
     a=p.parse_args()
-    if not a.cluster:
-        a.host=a.host or os.getenv('REDIS_HOST')
-        if not a.host:
-            p.error('Specify --host, REDIS_HOST or --cluster')
-    if a.db_port is None:
-        a.db_port=443 if a.cluster else int(os.getenv('REDIS_PORT') or 443)
-    for field,env in [('cacert','REDIS_CA_CERT'),('cert','REDIS_CLIENT_CERT'),('key','REDIS_CLIENT_KEY'),('db_user','REDIS_USERNAME')]:
-        if not getattr(a,field):
-            setattr(a,field,os.getenv(env) or None)
-    mode=os.getenv('REDIS_USE_SSL','')
-    if mode not in ('','0','1') or (a.plain and mode=='1'):
-        p.error('Check REDIS_USE_SSL and --plain')
-    if (a.plain or mode=='0') and (a.cert or a.cacert or a.relax_x509_strict):
-        p.error('Plain TCP conflicts with TLS settings')
+    if not a.host or not 1<=a.db_port<=65535 or bool(a.cert)!=bool(a.key):
+        p.error('Specify --host or REDIS_HOST, a valid port and matching cert/key options.')
+    if min(a.max_ops,a.max_duration,a.batch_size,a.sample_size)<1 or a.sample_size>5000 or a.batch_size>100 or not 0<=a.delay<=60:
+        p.error('Use positive limits, sample <=5000, batch <=100 and delay 0..60.')
     try:
         import redis
     except ImportError:
         raise Failure('Install redis-py with python -m pip install --upgrade redis')
-    if a.cluster and not a.username or bool(a.cert)!=bool(a.key) or a.host and a.database:
-        p.error('Cluster requires --username. Supply cert/key together. --database requires --cluster.')
-    if min(a.max_ops,a.max_duration,a.batch_size,a.sample_size)<1 or a.sample_size>5000 or a.batch_size>100 or not 0<=a.delay<=60:
-        p.error('Use positive limits, sample <=5000, batch <=100 and delay 0..60.')
     os.umask(0o077)
-    path=Path(a.rules) if a.rules else Path(__file__).with_name('rules.json')
-    rules=json.loads(path.read_text()) if a.rules or path.exists() else DEFAULT_RULES
-    if a.db_config and a.overrides:
-        p.error('Choose --db-config or --overrides.')
-    config=a.db_config or a.overrides
-    overrides=json.loads(Path(config).read_text()) if config else {}
-    if not isinstance(overrides,dict) or any(not isinstance(v,dict) for v in overrides.values()):
-        raise Failure('Expected JSON object mapping database names to profiles.')
-    dbs=inventory(a)
-    if a.db_config:
-        selected={d['name'] for d in dbs}
-        if a.database and selected-set(overrides):
-            raise Failure('Requested database missing from --db-config')
-        if not a.database and set(overrides)-selected:
-            raise Failure('Unknown database in --db-config. Check exact database names.')
-        dbs=[d for d in dbs if d['name'] in overrides]
-        if not dbs:
-            raise Failure('No matching database profiles')
+    rules=DEFAULT_RULES
     pw=os.getenv('REDIS_PASSWORD',os.getenv('DB_PASS')) or None
-    if a.ask_password:
-        pw=getpass.getpass('Database password: ') or None
     out=Path(a.output)
     if not a.ping_only: out.mkdir(parents=True,exist_ok=False)
     tables={n:(h.split(),[]) for n,h in [
@@ -451,48 +326,45 @@ def main():
     errors=[]
     failed=False
     if not a.ping_only: print('Report directory:',out,flush=True)
-    for index,d in enumerate(dbs,1):
-        if not a.no_progress:
-            print(f"[{index}/{len(dbs)}] Connecting to {ascii(d['name'])}",file=sys.stderr,flush=True)
-            d.update(_progress=True,_start=time.monotonic())
-        name=d['name']
-        rows,issues=Counter(),Counter()
-        try:
-            status=run_db(a,d,overrides.get(name,{}),pw,rules,rows,issues)
-        except ssl.SSLCertVerificationError as e:
-            status=f'Database TLS verification failed (code {e.verify_code}): {e.verify_message}'
-            issues['SSLCertVerificationError']+=1
-        except socket.gaierror:
-            endpoint=overrides.get(name,{}).get('host',d['host'])
-            status=f'Database DNS lookup failed for {ascii(endpoint)}. Check DNS or --overrides.'
-            issues[status]+=1
-        except (Failure,OSError,ValueError,KeyError,TypeError) as e:
-            status=str(e) if isinstance(e,Failure) else type(e).__name__
-            issues[status]+=1
-        if a.ping_only:
-            print(ascii(name),status,flush=True)
-            failed |= status!='PONG'
-            continue
-        total=sum(rows.values())
-        uses,types,ttls=Counter(),Counter(),Counter()
-        for (marker,label,confidence,typ,ttl,size),count in rows.items():
-            tables['key_patterns'][1].append([name,marker,typ,ttl,size,count,label,confidence])
-            uses[label,confidence]+=count
-            types[typ]+=count
-            ttls[ttl]+=count
-        for (label,confidence),count in uses.most_common():
-            tables['usecase_analysis'][1].append([name,label,confidence,count,round(100*count/total,2)])
-        for table,counts in [('datatype_distribution',types),('ttl_distribution',ttls)]:
-            tables[table][1].extend([name,k,v] for k,v in counts.most_common())
-        tables['cluster_summary'][1].append([name,d['mode'],d.get('total_keys',''),total,status,uses.most_common(1)[0][0][0] if uses else 'Unassessed'])
-        tables['database_details'][1].append([name]+[d.get(k,'') for k in 'uid memory_limit eviction persistence shards'.split()])
-        errors.extend(f"{ascii(name)} {k} {v}\n" for k,v in issues.items())
-        failed |= status not in ('complete','empty') or any(k.endswith(('NOPERM','ERR','server_error')) for k in issues)
-        if sys.stderr.isatty() and '_last' in d:
-            print(file=sys.stderr)
-        print(ascii(name),status,total,'sampled',dict(issues),flush=True)
-        report(out,tables,errors)
-        markdown(out,tables,errors,len(dbs),rules)
+    name=a.host
+    print(f'Connecting to {ascii(name)} on port {a.db_port}',file=sys.stderr,flush=True)
+    d=dict(mode='direct',_progress=True,_start=time.monotonic())
+    rows,issues=Counter(),Counter()
+    try:
+        status=run_db(a,d,pw,rules,rows,issues)
+    except ssl.SSLCertVerificationError as e:
+        status=f'Database TLS verification failed (code {e.verify_code}): {e.verify_message}'
+        issues['SSLCertVerificationError']+=1
+    except socket.gaierror:
+        endpoint=name
+        status=f'Database DNS lookup failed for {ascii(endpoint)}. Check DNS and hostname.'
+        issues[status]+=1
+    except (Failure,OSError,ValueError,KeyError,TypeError) as e:
+        status=str(e) if isinstance(e,Failure) else type(e).__name__
+        issues[status]+=1
+    if a.ping_only:
+        print(ascii(name),status,flush=True)
+        return int(status!='PONG')
+    total=sum(rows.values())
+    uses,types,ttls=Counter(),Counter(),Counter()
+    for (marker,label,confidence,typ,ttl,size),count in rows.items():
+        tables['key_patterns'][1].append([name,marker,typ,ttl,size,count,label,confidence])
+        uses[label,confidence]+=count
+        types[typ]+=count
+        ttls[ttl]+=count
+    for (label,confidence),count in uses.most_common():
+        tables['usecase_analysis'][1].append([name,label,confidence,count,round(100*count/total,2)])
+    for table,counts in [('datatype_distribution',types),('ttl_distribution',ttls)]:
+        tables[table][1].extend([name,k,v] for k,v in counts.most_common())
+    tables['cluster_summary'][1].append([name,d['mode'],d.get('total_keys',''),total,status,uses.most_common(1)[0][0][0] if uses else 'Unassessed'])
+    tables['database_details'][1].append([name]+[d.get(k,'') for k in 'uid memory_limit eviction persistence shards'.split()])
+    errors.extend(f"{ascii(name)} {k} {v}\n" for k,v in issues.items())
+    failed |= status not in ('complete','empty') or any(k.endswith(('NOPERM','ERR','server_error')) for k in issues)
+    if sys.stderr.isatty() and '_last' in d:
+        print(file=sys.stderr)
+    print(ascii(name),status,total,'sampled',dict(issues),flush=True)
+    report(out,tables,errors)
+    markdown(out,tables,errors,1,rules)
     if not a.ping_only: print(out)
     return int(failed)
 
@@ -502,4 +374,4 @@ if __name__=='__main__':
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception as exc:
-        sys.exit(str(exc) if isinstance(exc,Failure) else 'Check configuration, TLS, inventory or output path: '+type(exc).__name__)
+        sys.exit(str(exc) if isinstance(exc,Failure) else 'Check configuration, TLS or output path: '+type(exc).__name__)

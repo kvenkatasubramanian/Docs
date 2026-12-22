@@ -2,6 +2,8 @@
 """Load synthetic data into a dedicated Redis test database. Python 3.9+."""
 import argparse, getpass, json, os, random, secrets, socket, ssl, struct, sys
 from pathlib import Path
+import base64, http.client
+from urllib.parse import urlsplit
 
 RULES = {
  "Rate limiting":["ratelimit ratelimiter throttle quota","string hash zset","short"],
@@ -83,11 +85,65 @@ def payload(label,i):
         'Profile':('HSET','id',user,'tier','silver')
     }[label]
 
+def discover(a):
+    u=urlsplit(a.cluster if '://' in a.cluster else 'https://'+a.cluster)
+    if u.scheme!='https' or not u.hostname or u.username is not None or u.query or u.fragment:
+        raise Failure('Use an HTTPS management URL without embedded credentials.')
+    path=u.path.rstrip('/')
+    if not path.endswith('/v1/bdbs'):
+        path+='/bdbs' if path.endswith('/v1') else '/v1/bdbs'
+    ctx=ssl.create_default_context(cafile=a.api_ca)
+    if not a.api_ca and a.cacert:
+        ctx.load_verify_locations(cafile=a.cacert)
+    conn=http.client.HTTPSConnection(u.hostname,u.port or 443,context=ctx,timeout=10)
+    password=os.getenv('API_PASS') or getpass.getpass('Cluster API password: ')
+    if not password:
+        raise Failure('Cluster API password required')
+    auth=base64.b64encode((a.username+':'+password).encode()).decode()
+    try:
+        conn.request('GET',path,headers={'Authorization':'Basic '+auth})
+        response=conn.getresponse()
+        if response.status!=200:
+            raise Failure(f'Cluster inventory HTTP {response.status}. Check URL and database list permissions.')
+        items=json.load(response)
+    except ssl.SSLCertVerificationError as exc:
+        raise Failure(f'Cluster TLS: {exc.verify_message}. Check --api-ca and management hostname.') from None
+    except (ValueError,http.client.HTTPException):
+        raise Failure('Invalid API response. Check the management HTTPS URL.') from None
+    except OSError as exc:
+        raise Failure('Cluster connection failed: '+type(exc).__name__) from None
+    finally:
+        conn.close()
+    if not isinstance(items,list):
+        raise Failure('Expected an inventory list from GET /v1/bdbs')
+    matches=[d for d in items if isinstance(d,dict) and d.get('name')==a.database]
+    if len(matches)!=1:
+        raise Failure('Expected exactly one visible database with that exact name')
+    db=matches[0]
+    endpoints=set()
+    for e in db.get('endpoints') or []:
+        if not isinstance(e,dict):
+            continue
+        host=e.get('dns_name')
+        port=str(e.get('port') or db.get('port') or '')
+        if isinstance(host,str) and host and port.isdecimal() and 0<int(port)<65536:
+            endpoints.add((host,int(port)))
+    if len(endpoints)!=1:
+        raise Failure('No unique advertised DNS endpoint. Use --host and --db-port directly.')
+    host,port=endpoints.pop()
+    print(f'Discovered {a.database!r} at {host!r} port {port}',flush=True)
+    return host,port
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for flag in ('host','cacert','cert','key','db-user','usecase'):
         p.add_argument('--'+flag)
-    p.add_argument('--db-port',type=int,default=443)
+    p.add_argument('--db-port',type=int,help='Direct database port (default 443)')
+    p.add_argument('--cluster',help='HTTPS cluster API URL, default port 443')
+    p.add_argument('--username',help='Cluster API username. Use API_PASS or the hidden prompt.')
+    p.add_argument('--database',help='Exact database name to discover')
+    p.add_argument('--api-ca',help='Separate management API CA file')
+    p.add_argument('--discover-only',action='store_true',help='Show endpoint without connecting to Redis or writing keys')
     p.add_argument('--sample-keys',type=int,default=1000)
     p.add_argument('--ttl',type=int,default=3600,help='Expiration in seconds for every new key (default 3600)')
     p.add_argument('--list-usecases',action='store_true')
@@ -101,13 +157,25 @@ def main():
     if a.list_usecases:
         print(*labels,sep='\n')
         return 0
+    if a.cluster:
+        if a.host or a.db_port is not None or not a.username or not a.database:
+            p.error('--cluster requires --username and --database and cannot be combined with --host or --db-port')
+    elif a.username or a.database or a.api_ca or a.discover_only:
+        p.error('Management options require --cluster')
+    if a.discover_only:
+        if a.dry_run:
+            p.error('Choose --discover-only or --dry-run')
+        discover(a)
+        return 0
+    if a.db_port is None:
+        a.db_port=443
     label=next((x for x in labels if x.casefold()==(a.usecase or '').strip().casefold()),None)
     if not label:
         p.error('Choose a supported --usecase with --list-usecases')
     if a.sample_keys<1 or not 1<=a.db_port<=65535 or bool(a.cert)!=bool(a.key):
         p.error('Check count, port and paired certificate/key.')
-    if not a.host and not a.dry_run:
-        p.error('--host is required')
+    if not (a.host or a.cluster or a.dry_run):
+        p.error('Specify --host or --cluster')
     markers,types,expiry=rules[label]
     marker=markers.split()[0]
     kind=TYPES[payload(label,1)[0]]
@@ -120,6 +188,8 @@ def main():
     print(f'{label} | {kind} | {a.sample_keys} keys | TTL {ttl}s | {prefix}*',flush=True)
     if a.dry_run:
         return 0
+    if a.cluster:
+        a.host,a.db_port=discover(a)
     ctx=ssl.create_default_context(cafile=a.cacert)
     if a.relax_x509_strict:
         ctx.verify_flags &= ~getattr(ssl,'VERIFY_X509_STRICT',0)

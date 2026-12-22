@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Load synthetic data into a dedicated Redis test database. Python 3.9+."""
-import argparse, getpass, json, os, random, secrets, socket, ssl, struct, sys
+import argparse, getpass, json, os, random, secrets, inspect, ssl, struct, sys
 from pathlib import Path
 import base64, http.client
 from urllib.parse import urlsplit
@@ -26,35 +26,43 @@ RULES = {
 class Failure(Exception):
     pass
 
-class Reply(Exception):
-    pass
-
-def read(f):
-    line = f.readline(8192)
-    if not line.endswith(b'\r\n'):
-        raise Failure('connection_closed_or_invalid_reply')
-    kind, data = line[:1], line[1:-2]
-    if kind == b'-':
-        code = data.split(b' ')[0].decode('ascii','ignore')
-        return Reply(code if code in ('WRONGTYPE','NOPERM','NOAUTH','WRONGPASS','MOVED','ASK','LOADING','CLUSTERDOWN','BUSY','ERR') else 'server_error')
-    if kind == b'+':
-        return data
-    if kind == b':':
-        return int(data)
-    if kind == b'$':
-        n = int(data)
-        if n == -1:
-            return None
-        if 0 <= n <= 8388608:
-            body = f.read(n)
-            if len(body) == n and f.read(2) == b'\r\n':
-                return body
-    raise Failure('unexpected_or_oversize_reply')
-
-def encode(cmd):
-    parts = [x if isinstance(x,bytes) else str(x).encode() for x in cmd]
-    return b'*%d\r\n'%len(parts) + b''.join(b'$%d\r\n'%len(x)+x+b'\r\n' for x in parts)
-
+def build_redis_client(a, redis):
+    password=os.getenv('REDIS_PASSWORD',os.getenv('DB_PASS')) or None
+    if a.ask_password:
+        password=getpass.getpass('Database password: ') or None
+    config=dict(host=a.host,port=a.db_port,decode_responses=True,
+                socket_timeout=10,socket_connect_timeout=10)
+    if password:
+        config['password']=password
+    if a.db_user and (password or a.db_user!='default'):
+        config['username']=a.db_user
+    files={'ssl_ca_certs':a.cacert,'ssl_certfile':a.cert,'ssl_keyfile':a.key}
+    mode=os.getenv('REDIS_USE_SSL','')
+    if mode not in ('','0','1'):
+        raise Failure('REDIS_USE_SSL must be 0 or 1')
+    if a.plain or mode=='0':
+        if any(files.values()) or mode=='1' or a.relax_x509_strict:
+            raise Failure('Plain TCP conflicts with TLS settings')
+        print('Warning: plain TCP sends credentials and data without encryption.',file=sys.stderr)
+    else:
+        config.update(ssl=True,ssl_cert_reqs='required',ssl_check_hostname=True)
+        for name,value in files.items():
+            if value:
+                if not Path(value).is_file():
+                    raise Failure(f'Cannot find {name} file: {value}')
+                config[name]=value
+        strict=os.getenv('REDIS_SSL_STRICT','')
+        if strict not in ('','0','1'):
+            raise Failure('REDIS_SSL_STRICT must be 0 or 1')
+        if a.relax_x509_strict and strict=='1':
+            raise Failure('Conflicting strict verification settings')
+        flag=getattr(ssl,'VERIFY_X509_STRICT',None)
+        if flag and (a.relax_x509_strict or strict=='0'):
+            if 'ssl_exclude_verify_flags' in inspect.signature(redis.connection.SSLConnection.__init__).parameters:
+                config['ssl_exclude_verify_flags']=[flag]
+            elif ssl.create_default_context().verify_flags & flag:
+                raise Failure('Upgrade redis-py for ssl_exclude_verify_flags support: python -m pip install --upgrade redis')
+    return redis.Redis(**config)
 
 # One key per atomic script. Never append to or replace an existing key.
 CREATE = """if redis.call('EXISTS',KEYS[1]) ~= 0 then return 0 end
@@ -150,7 +158,13 @@ def main():
     p.add_argument('--relax-x509-strict',action='store_true',help='Legacy CA compatibility for verification error 92')
     p.add_argument('--dry-run',action='store_true',help='Preview locally without opening a connection')
     p.add_argument('--rules',type=Path)
+    p.add_argument('--plain',action='store_true',help='Explicitly use unencrypted TCP (TLS is the default)')
+    p.add_argument('--ask-password',action='store_true',help='Prompt for a database password instead of using environment variables')
+    p.add_argument('--ping-only',action='store_true',help='Check Redis connectivity without writing data')
     a=p.parse_args()
+    for field,env in [('cacert','REDIS_CA_CERT'),('cert','REDIS_CLIENT_CERT'),('key','REDIS_CLIENT_KEY'),('db_user','REDIS_USERNAME')]:
+        if not getattr(a,field):
+            setattr(a,field,os.getenv(env) or None)
     path=a.rules or Path(__file__).with_name('rules.json')
     rules=json.loads(path.read_text()) if a.rules or path.exists() else RULES
     labels=[name for name in rules if name in RULES]
@@ -167,59 +181,64 @@ def main():
             p.error('Choose --discover-only or --dry-run')
         discover(a)
         return 0
+    if not a.cluster:
+        a.host=a.host or os.getenv('REDIS_HOST')
     if a.db_port is None:
-        a.db_port=443
+        a.db_port=443 if a.cluster else int(os.getenv('REDIS_PORT') or 443)
+    if a.ping_only and a.dry_run:
+        p.error('Choose --ping-only or --dry-run')
     label=next((x for x in labels if x.casefold()==(a.usecase or '').strip().casefold()),None)
-    if not label:
+    if not label and not a.ping_only:
         p.error('Choose a supported --usecase with --list-usecases')
     if a.sample_keys<1 or not 1<=a.db_port<=65535 or bool(a.cert)!=bool(a.key):
         p.error('Check count, port and paired certificate/key.')
     if not (a.host or a.cluster or a.dry_run):
         p.error('Specify --host or --cluster')
-    markers,types,expiry=rules[label]
-    marker=markers.split()[0]
-    kind=TYPES[payload(label,1)[0]]
-    if kind not in types.split() or not marker.isascii() or not marker.isalnum():
-        p.error('Rule incompatible with built-in data generator')
-    if not 1 <= a.ttl <= 2147483647:
-        p.error('--ttl must be between 1 and 2147483647 seconds')
-    ttl=a.ttl
-    prefix=f'sample:{marker}:{secrets.token_hex(12)}:'
-    print(f'{label} | {kind} | {a.sample_keys} keys | TTL {ttl}s | {prefix}*',flush=True)
-    if a.dry_run:
-        return 0
+    if not a.ping_only:
+        markers,types,expiry=rules[label]
+        marker=markers.split()[0]
+        kind=TYPES[payload(label,1)[0]]
+        if kind not in types.split() or not marker.isascii() or not marker.isalnum():
+            p.error('Rule incompatible with built-in data generator')
+        if not 1 <= a.ttl <= 2147483647:
+            p.error('--ttl must be between 1 and 2147483647 seconds')
+        ttl=a.ttl
+        prefix=f'sample:{marker}:{secrets.token_hex(12)}:'
+        print(f'{label} | {kind} | {a.sample_keys} keys | TTL {ttl}s | {prefix}*',flush=True)
+        if a.dry_run:
+            return 0
     if a.cluster:
         a.host,a.db_port=discover(a)
-    ctx=ssl.create_default_context(cafile=a.cacert)
-    if a.relax_x509_strict:
-        ctx.verify_flags &= ~getattr(ssl,'VERIFY_X509_STRICT',0)
-        print('Legacy CA compatibility enabled. Hostname and chain verification remain enabled.',file=sys.stderr)
-    if a.cert:
-        ctx.load_cert_chain(a.cert,a.key)
-    password=os.getenv('DB_PASS')
-    if password is None:
-        password=getpass.getpass('Database password (blank for certificate only): ')
-    if a.db_user and not password:
-        p.error('--db-user requires a password')
+    try:
+        import redis
+        import redis.connection
+    except ImportError:
+        raise Failure('Install redis-py with: python -m pip install --upgrade redis')
     done=0
     try:
-        with socket.create_connection((a.host,a.db_port),timeout=10) as raw, ctx.wrap_socket(raw,server_hostname=a.host) as sock, sock.makefile('rb') as f:
-            if password:
-                sock.sendall(encode(('AUTH',a.db_user,password) if a.db_user else ('AUTH',password)))
-                reply=read(f)
-                if reply!=b'OK':
-                    raise Failure('AUTH failed: '+str(reply))
+        with build_redis_client(a,redis) as client:
+            print(f'Pinging Redis at {a.host}:{a.db_port}...',flush=True)
+            if not client.ping():
+                raise Failure('PING failed')
+            print('PONG',flush=True)
+            if a.ping_only:
+                return 0
             for start in range(1,a.sample_keys+1,25):
                 ids=range(start,min(start+25,a.sample_keys+1))
-                sock.sendall(b''.join(encode(('EVAL',CREATE,1,prefix+str(i),ttl,*payload(label,i))) for i in ids))
-                replies=[read(f) for i in ids]
+                with client.pipeline(transaction=False) as pipe:
+                    for i in ids:
+                        pipe.eval(CREATE,1,prefix+str(i),ttl,*payload(label,i))
+                    replies=pipe.execute(raise_on_error=False)
                 done+=replies.count(1)
                 for v in replies:
                     if v!=1:
                         raise Failure('Key collision or expiry failure' if v==0 else f'Write failed ({v}). Check EVAL and Redis command permissions.')
                 print(f'{done}/{a.sample_keys} created ({100*done//a.sample_keys}%)',end='\r' if sys.stdout.isatty() else '\n',flush=True)
+    except redis.exceptions.RedisError as exc:
+        raise Failure(f'{type(exc).__name__}: {exc}') from None
     finally:
-        print(f'\nConfirmed writes: {done}/{a.sample_keys}. Prefix: {prefix}')
+        if not a.ping_only:
+            print(f'\nConfirmed writes: {done}/{a.sample_keys}. Prefix: {prefix}')
     return 0
 
 if __name__=='__main__':

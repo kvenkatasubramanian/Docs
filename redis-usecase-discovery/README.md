@@ -86,9 +86,21 @@ Run before the sample keys expire. Choose a new output folder each time. Open `r
 | `--ping-only` | Off | Send PING and exit without sampling keys or generating reports. |
 | `-h`, `--help` | Off | Show the script's options and exit. |
 
+### Use Case Analysis
+
+In `summary.md`, each use case shows the sample count, sample share, confidence and three TTL columns.
+
+| Column | Meaning |
+|---|---|
+| With TTL | Keys that have an expiration time. |
+| Without TTL | Keys that have no expiration time. |
+| Avg. remaining TTL | Average time left for expiring keys only. N/A means no keys in this group expire. |
+
+For example, if two keys expire in 10 and 20 minutes and a third has no expiry, the average is 15 minutes. See `ttl_distribution.csv` for the full sample grouped by time remaining.
+
 ### Memory reports
 
-With `--memory`, open `summary.md` or `redis_usecase_report.html` for the results. The same data is available in four CSV files.
+Open `summary.md` for the six-section report. Use `--memory` to include memory statistics and rankings. The same data is available in four CSV files.
 
 | File | Contents |
 |---|---|

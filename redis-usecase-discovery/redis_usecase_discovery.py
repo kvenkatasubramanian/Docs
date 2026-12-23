@@ -66,9 +66,14 @@ def classify(key,typ,t,rules):
                 return name+':{...}',label if match else 'Unknown',('Medium' if fits else 'Low') if match else 'Unknown'
     return '{redacted}','Unknown','Unknown'
 
-def inspect(c,keys,rules,rows,issues,lengths):
+def inspect(c,keys,rules,rows,issues,lengths,ttl_stats):
     replies = c.batch([(op,k) for k in keys for op in ('TYPE','TTL')])
     accepted=[]
+    def record(row,seconds):
+        stats=ttl_stats.setdefault(row[1],Counter())
+        if seconds>=0:
+            stats['expiring']+=1
+            stats['seconds']+=seconds
     pending = []
     for k,raw,t in zip(keys,replies[::2],replies[1::2]):
         for op,v in [('TYPE',raw),('TTL',t)]:
@@ -84,11 +89,12 @@ def inspect(c,keys,rules,rows,issues,lengths):
             typ='other'
         row = (*classify(k,typ,t,rules),typ,bucket(t))
         if lengths and typ in LENGTH:
-            pending.append(((LENGTH[typ],k),row))
+            pending.append(((LENGTH[typ],k),row,t))
         else:
+            record(row,t)
             accepted.append((k,typ,row[0],''))
             rows[row+('',)] += 1
-    for ((cmd,k),row),v in zip(pending,c.batch([x for x,_ in pending])):
+    for ((cmd,k),row,t),v in zip(pending,c.batch([x for x,_,_ in pending])):
         if isinstance(v,Reply):
             issues[cmd+'_'+str(v)]+=1
             if str(v)=='WRONGTYPE':
@@ -100,6 +106,7 @@ def inspect(c,keys,rules,rows,issues,lengths):
             if check!=row[3].encode():
                 issues['missing_or_changed']+=1
                 continue
+        record(row,t)
         rows[row+(v,)] += 1
         accepted.append((k,row[3],row[0],v))
     return accepted
@@ -194,7 +201,7 @@ def sample(c,a,rules,rows,issues,meta):
             elif (digest := hashlib.sha256(k).digest()) not in seen:
                 seen.add(digest)
                 keys.append(k)
-        accepted=inspect(c,keys,rules,rows,issues,a.lengths)
+        accepted=inspect(c,keys,rules,rows,issues,a.lengths,a.ttl_stats)
         if a.memory:
             measure(c,accepted,a,issues)
         progress(meta,sum(rows.values()),target,attempts)
@@ -247,40 +254,120 @@ def run_db(a,d,password,rules,rows,issues):
 def safe(x):
     return "'"+x if isinstance(x,str) and x.lstrip().startswith(('=','+','-','@')) else x
 
-def markdown(out,tables,errors,planned,rules=DEFAULT_RULES):
-    def clean(x):
-        return html.escape(' '.join(str(x).split())).replace('|','&#124;').replace('[','&#91;').replace(']','&#93;')
-    summary=tables['cluster_summary'][1]
-    completed=sum(row[4]=='complete' for row in summary)
-    empty=sum(row[4]=='empty' for row in summary)
-    lines=['# Redis use case discovery','',
-           f'**{len(summary)} of {planned} databases processed** · {completed} complete · {empty} empty · {len(summary)-completed-empty} incomplete or failed',
-           '',f'**{sum(row[3] for row in summary):,} keys sampled** across processed databases.',
-           '', 'Use cases are estimates. Percentages describe sampled keys only. Review incomplete results and unknown patterns with the application owner.','']
-    def table(title,headers,records):
-        if not records:
+def format_memory(n):
+    if not isinstance(n,(float,int)):
+        return 'N/A'
+    for unit in ('B','KiB','MiB','GiB','TiB'):
+        if n<1024 or unit=='TiB':
+            return f'{n:,.2f}'.rstrip('0').rstrip('.')+' '+unit
+        n/=1024
+
+def markdown(out,tables,errors,ttl_stats,rules=DEFAULT_RULES):
+    def clean(value):
+        text=html.escape(str(value)).replace('\n',' ').replace('\r',' ')
+        for char in '|[]`*_\\':
+            text=text.replace(char,f'&#{ord(char)};')
+        return text
+    def records(key):
+        return tables.get(key,([],[]))[1]
+    def section(number,title):
+        lines.extend([f'## {number}. {title}',''])
+    def table(headers,rows):
+        if not rows:
+            lines.extend(['No sampled keys available.',''])
             return
-        lines.extend(['## '+title,'','| '+' | '.join(headers)+' |','| '+' | '.join(['---']*len(headers))+' |'])
-        lines.extend('| '+' | '.join(clean(x) for x in row)+' |' for row in records)
+        lines.extend(['| '+' | '.join(headers)+' |','| '+' | '.join(['---']*len(headers))+' |'])
+        lines.extend('| '+' | '.join(clean(v) for v in row)+' |' for row in rows)
         lines.append('')
-    table('Database overview',['Database','Mode','Total keys','Sampled','Status','Leading candidate'],summary)
-    table('Likely use cases',['Database','Candidate','Confidence','Keys','Sample share'],
-          [[*row[:-1],str(row[-1])+'%'] for row in tables['usecase_analysis'][1]])
-    for key,label in [('datatype_distribution','Data type'),('ttl_distribution','Remaining TTL')]:
-        table(label+' distribution',['Database',label,'Keys'],tables[key][1])
-    if 'sample_memory_summary' in tables:
-        lines.extend(['## Sampled key memory','',
-            'Ranked by estimated memory in bytes. Averages and percentages exclude missing measurements. Check measured counts for coverage.',''])
-        for key in ('sample_memory_summary','top_memory_keys','largest_by_type','key_size_distribution'):
-            headers,data=tables[key]
-            table(key.replace('_',' ').title(),[h.replace('_',' ').capitalize() for h in headers],data)
-    lines.extend(['## Observations and Recommendations',''])
-    grouped={}
-    for db,marker,typ,ttl,size,count,label,confidence in tables.get('key_patterns',([],[]))[1]:
-        stats=grouped.setdefault(db,{}).setdefault(label,Counter())
-        stats['total']+=count
-        stats['missing']+=count*(ttl=='no expiry')
-        stats['long']+=count*(ttl!='no expiry' and confidence=='Low')
+    db,_,n,total,status,_=records('cluster_summary')[0]
+    def share(count):
+        return f'{count/total:.2%}' if total else 'N/A'
+    memory=records('sample_memory_summary')
+    measured=memory[0][2] if memory else 0
+    lines=['# Redis use case discovery','']
+    section(1,'Database Overview')
+    overview=[['Database',db],['Status',status],['Total keys at start',n if n!='' else 'Unknown'],
+              ['Sampled keys',total],['Sampling coverage',f'{total/n:.2%}' if n else 'N/A']]
+    if memory:
+        overview.append(['Average memory per measured key',format_memory(memory[0][3])])
+        if measured!=total:
+            overview.append(['Memory measured',f'{measured} of {total} keys'])
+    table(['Attribute','Value'],overview)
+    lines.extend(['Results describe the sample. Memory estimates include only measured keys.' if memory else 'Results describe the sample.',''])
+    section(2,'Use Case Analysis')
+    uses=records('usecase_analysis')
+    groups={}
+    for _,label,confidence,k,_ in uses:
+        groups.setdefault(label,Counter())[confidence]+=k
+    analysis=[]
+    for label,levels in sorted(groups.items(),key=lambda item:-sum(item[1].values())):
+        k=sum(levels.values())
+        stats=ttl_stats[label]
+        exp=stats['expiring']
+        avg='N/A'
+        if exp:
+            seconds=stats['seconds']/exp
+            avg=f'{seconds:.2f} s' if seconds<60 else f'{seconds/60:.2f} min'
+        confidence=', '.join(levels) if len(levels)==1 else ', '.join(f'{l} ({n})' for l,n in levels.items())
+        analysis.append([label,k,share(k),exp,k-exp,avg,confidence])
+    table(['Use case','Keys','Sample share','With TTL','Without TTL','Avg. remaining TTL','Confidence'],analysis)
+    if analysis:
+        lines.extend(['Average remaining TTL includes only keys with an expiry. N/A means none had an expiry.',''])
+    section(3,'Data Type and Memory Analysis')
+    headers=['Data type','Keys','Sample share']
+    if memory:
+        if measured!=total:
+            headers.append('Measured')
+        headers+=['Average memory','Largest key by memory']
+    stats={t:(m,avg) for t,_,m,avg in memory}
+    largest={t:v for v,t,_,_ in records('largest_by_type')}
+    rows=[]
+    for _,typ,k in records('datatype_distribution'):
+        row=[typ,k,share(k)]
+        if memory:
+            m,avg=stats[typ]
+            if measured!=total:
+                row.append(m)
+            row.extend([format_memory(avg),format_memory(largest.get(typ))])
+        rows.append(row)
+    table(headers,rows)
+    section(4,'Key Size Distribution')
+    if measured:
+        table(['Memory range','Keys','Measured share'],[[label,k,f'{pct:g}%'] for label,k,pct in records('key_size_distribution') if k])
+    else:
+        lines.extend(['No memory measurements available.' if memory else 'Run with `--memory` to populate sections 4 and 5.',''])
+    section(5,'Top Memory-Consuming Keys')
+    if measured:
+        table(['Rank','Key reference','Type','Memory','String bytes or entries'],
+              [[i,ref,t,format_memory(v),length if length!='' else 'N/A']
+               for i,(v,t,ref,length) in enumerate(records('top_memory_keys'),1)])
+    else:
+        lines.extend(['No measured keys to rank.',''])
+    section(6,'Observations and Recommendations')
+    notes=[]
+    if status=='empty':
+        notes.append('The database was empty. Retry during normal traffic if activity was expected.')
+    elif status!='complete':
+        notes.append('The sample is incomplete. Check errors.log and repeat before drawing conclusions.')
+    if memory and measured<total:
+        notes.append('Some memory estimates are missing. Check command permissions and whether keys expired during sampling.')
+    counts=Counter()
+    for _,label,_,k,_ in uses:
+        counts[label]+=k
+    unknown=counts.pop('Unknown',0)
+    if unknown:
+        notes.append('Review unclassified key patterns with the application owner.')
+    if len(counts)>1 and max(counts.values())-min(counts.values())<=0.05*total:
+        notes.append('The identified use cases have similar sample shares. Avoid treating one as the primary workload.')
+    if total and len(records('ttl_distribution'))==1 and records('ttl_distribution')[0][1]!='no expiry':
+        notes.append('All sampled keys fall in one expiration window. Confirm the TTL policy if this was unexpected.')
+    missing,long=Counter(),Counter()
+    for _,_,_,ttl,_,k,label,confidence in records('key_patterns'):
+        hint=rules.get(label,('', '', 'any'))[2]
+        if hint!='any' and ttl=='no expiry':
+            missing[label]+=k
+        elif hint=='short' and confidence=='Low':
+            long[label]+=k
     advice={
         'Locking':'Check that a failed worker cannot leave a lock indefinitely. Review lease expiry and owner-safe release.',
         'Caching':'Confirm how stale entries are invalidated and how cache growth is bounded.',
@@ -289,50 +376,29 @@ def markdown(out,tables,errors,planned,rules=DEFAULT_RULES):
         'OTP':'Verify the code lifetime and single-use enforcement.',
         'Rate limiting':'Check the time window and how counters are reset.',
         'Idempotency':'Compare the retention period with the retry window.'}
-    for db,mode,n,total,status,lead in summary:
-        lines.extend(['### '+clean(db),''])
-        if status=='empty':
-            lines.extend(['No keys were present. Repeat during normal traffic if activity is expected.',''])
-            continue
-        if status!='complete':
-            lines.extend([f'Incomplete sample ({clean(status)}). Review errors.log and retry before drawing conclusions.',''])
-        if not total:
-            continue
-        lines.extend([f'Analyzed {total:,} sampled keys. The percentages below are within each candidate group.',''])
-        for label,stats in sorted(grouped.get(db,{}).items(),key=lambda x:-x[1]['total']):
-            k,m,long=stats['total'],stats['missing'],stats['long']
-            hint=rules.get(label,('', '', 'any'))[2]
-            msg=f"- **{clean(label)}** — {k:,} keys. {m:,} of {k:,} ({m/k:.1%}) had no expiry."
-            if label=='Unknown':
-                msg+=' Confirm naming conventions with the application owner before extending the classification rules.'
-            elif hint=='any':
-                msg+=' This rule accepts keys with or without expiry. No TTL discrepancy was found.'
-            elif m or long:
-                if long:
-                    msg+=f' {long:,} had more than 10 minutes remaining. For synthetic data, the loader defaults to one hour. Use `--ttl 600` to test this short-lived rule.'
-                msg+=' '+advice.get(label,'Confirm the intended expiry policy with the application owner.')
-            else:
-                msg+=' All sampled keys in this group matched the TTL rule.'
-            lines.append(msg)
-        lines.append('')
-    if errors:
-        lines.extend(['## Issues','']+['- '+clean(e) for e in errors])
+    for label in sorted(set(missing)|set(long)):
+        findings=[]
+        if missing[label]:
+            findings.append(f'{missing[label]} keys without expiry')
+        if long[label]:
+            findings.append(f'{long[label]} keys with more than ten minutes remaining')
+        notes.append(label+' — '+', '.join(findings)+'. '+advice.get(label,'Verify the expiration policy.'))
+    if errors and status=='complete':
+        notes.append('See errors.log for collection warnings.')
+    if not notes:
+        notes.append('No exceptions to the configured TTL rules were found. Confirm inferred use cases with the application owner.')
+    lines.extend('- '+clean(note) for note in notes)
+    lines.append('')
     temp=out/'summary.md.tmp'
     temp.write_text('\n'.join(lines)+'\n',encoding='utf-8')
     temp.replace(out/'summary.md')
 
 def report(out,tables,errors):
-    page=['<meta charset="utf-8"><style>body{font:15px system-ui;margin:3%}th,td{padding:6px;border-bottom:1px solid #ddd;text-align:left}th{background:#164458;color:white}</style><h1>Redis use case discovery</h1><p>Sample counts only. Labels are hypotheses. TTL is remaining lifetime. Length is bytes for strings and entry count for collections. Blank means unavailable or disabled.</p>']
     for name,(header,records) in tables.items():
-        page.append('<h2>'+name.replace('_',' ').title()+'</h2><table>')
         with (out/(name+'.csv')).open('w',newline='') as f:
             w=csv.writer(f)
-            for i,row in enumerate([header]+records):
+            for row in [header]+records:
                 w.writerow(map(safe,row))
-                tag='td' if i else 'th'
-                page.append('<tr>'+''.join(f'<{tag}>{html.escape(str(x))}</{tag}>' for x in row)+'</tr>')
-        page.append('</table>')
-    (out/'redis_usecase_report.html').write_text(''.join(page),encoding='utf8')
     (out/'errors.log').write_text(''.join(errors))
 
 def main():
@@ -359,6 +425,7 @@ def main():
     a=p.parse_args()
     if a.top<1 or (not a.memory and (a.show_key_names or a.top!=10)):
         p.error('Use --memory with a positive --top or --show-key-names')
+    a.ttl_stats={}
     a.measured=[]
     a.memory_blocked=False
     a.lengths=a.lengths or a.memory
@@ -376,7 +443,7 @@ def main():
     out=Path(a.output)
     if not a.ping_only: out.mkdir(parents=True,exist_ok=False)
     tables={n:(h.split(),[]) for n,h in [
-        ('cluster_summary','database mode total_keys sampled status leading_candidate'),
+        ('cluster_summary','database mode total_keys sampled status most_common_use_case_in_sample'),
         ('database_details','database uid memory_limit eviction persistence shards'),
         ('key_patterns','database marker type remaining_ttl length count candidate confidence'),
         ('datatype_distribution','database type count'),('ttl_distribution','database remaining_ttl count'),
@@ -414,7 +481,12 @@ def main():
         tables['usecase_analysis'][1].append([name,label,confidence,count,round(100*count/total,2)])
     for table,counts in [('datatype_distribution',types),('ttl_distribution',ttls)]:
         tables[table][1].extend([name,k,v] for k,v in counts.most_common())
-    tables['cluster_summary'][1].append([name,d['mode'],d.get('total_keys',''),total,status,uses.most_common(1)[0][0][0] if uses else 'Unassessed'])
+    counts=Counter()
+    for (label,confidence),count in uses.items():
+        counts[label]+=count
+    highest=max(counts.values(),default=0)
+    leaders=', '.join(sorted(label for label,n in counts.items() if n==highest))
+    tables['cluster_summary'][1].append([name,d['mode'],d.get('total_keys',''),total,status,leaders or 'Unassessed'])
     tables['database_details'][1].append([name]+[d.get(k,'') for k in 'uid memory_limit eviction persistence shards'.split()])
     errors.extend(f"{ascii(name)} {k} {v}\n" for k,v in issues.items())
     failed |= status not in ('complete','empty') or any(k.endswith(('NOPERM','ERR','server_error')) for k in issues)
@@ -427,7 +499,7 @@ def main():
             print('Memory checks stopped after a Redis error. See errors.log.',file=sys.stderr)
             failed=True
     report(out,tables,errors)
-    markdown(out,tables,errors,1,rules)
+    markdown(out,tables,errors,a.ttl_stats,rules)
     if not a.ping_only: print(out)
     return int(failed)
 

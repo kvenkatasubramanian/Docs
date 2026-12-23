@@ -1,3 +1,5 @@
+# Redis sample data and use case discovery
+
 Install the Redis client with `python -m pip install --upgrade redis`. Replace the hostname and certificate paths below. Use `--relax-x509-strict` only for a legacy test CA that triggers error 92.
 
 ## 1. `load_sample_data.py`
@@ -5,15 +7,15 @@ Install the Redis client with `python -m pip install --upgrade redis`. Replace t
 Create 1,000 session keys in a dedicated test database. They expire after one hour.
 
 ```powershell
-python load_sample_data.py \
-  --host test-db.redis-enterprise.example.com \
-  --db-port 443 \
-  --cacert certs/demo-ca.crt \
-  --cert certs/client.crt \
-  --key certs/client.key \
-  --sample-keys 1000 \
-  --usecase "Session management" \
-  --ttl 3600 \
+python load_sample_data.py `
+  --host test-db.redis-enterprise.example.com `
+  --db-port 443 `
+  --cacert certs/demo-ca.crt `
+  --cert certs/client.crt `
+  --key certs/client.key `
+  --sample-keys 1000 `
+  --usecase "Session management" `
+  --ttl 3600 `
   --relax-x509-strict
 ```
 
@@ -22,7 +24,7 @@ Run `python load_sample_data.py --list-usecases` to see all 16 choices. Add `--d
 ### Parameters for `load_sample_data.py`
 
 | Parameter | Default | Purpose |
-| - | - | - |
+|---|---|---|
 | `--host HOST` | None | Hostname of the test database to populate. Required for a connection. Used for TLS hostname verification. |
 | `--db-port PORT` | `443` | Port exposed by the database or OpenShift route. |
 | `--cacert FILE` | System trust | CA certificate used to verify the Redis server. |
@@ -42,19 +44,20 @@ Run `python load_sample_data.py --list-usecases` to see all 16 choices. Add `--d
 Sample existing keys to identify likely use cases without reading application values.
 
 ```powershell
-python redis_usecase_discovery.py \
-  --host test-db.redis-enterprise.example.com \
-  --db-port 443 \
-  --cacert certs/demo-ca.crt \
-  --cert certs/client.crt \
-  --key certs/client.key \
-  --sample-size 500 \
-  --batch-size 10 \
-  --max-ops 50 \
-  --delay 0.25 \
-  --max-duration 300 \
-  --lengths \
-  --output reports-test-db \
+python redis_usecase_discovery.py `
+  --host test-db.redis-enterprise.example.com `
+  --db-port 443 `
+  --cacert certs/demo-ca.crt `
+  --cert certs/client.crt `
+  --key certs/client.key `
+  --sample-size 500 `
+  --batch-size 10 `
+  --max-ops 50 `
+  --delay 0.25 `
+  --max-duration 300 `
+  --memory `
+  --top 10 `
+  --output reports-test-db `
   --relax-x509-strict
 ```
 
@@ -63,7 +66,7 @@ Run before the sample keys expire. Choose a new output folder each time. Open `r
 ### Parameters for `redis_usecase_discovery.py`
 
 | Parameter | Default | Purpose |
-| - | - | - |
+|---|---|---|
 | `--host HOST` | None | Hostname of the database to analyze. Required for a connection. Used for TLS hostname verification. |
 | `--db-port PORT` | `443` | Port exposed by the database or OpenShift route. |
 | `--cacert FILE` | System trust | CA certificate used to verify the Redis server. |
@@ -76,6 +79,22 @@ Run before the sample keys expire. Choose a new output folder each time. Open `r
 | `--delay SECONDS` | 0.25 | Pause between batches. Accepts 0 to 60 seconds. |
 | `--max-duration SECONDS` | 300 | Stop sampling after this time budget and report the observations collected so far. |
 | `--lengths` | Off | Measure string bytes or collection entry counts where supported. Adds Redis commands. |
+| `--memory` | Off | Estimate memory per sampled key with `MEMORY USAGE ... SAMPLES 5`. Also enables `--lengths`. |
+| `--top N` | 10 | Show the N largest measured keys by memory. Use with `--memory`. |
+| `--show-key-names` | Off | Include actual key names in memory rankings. Use with `--memory` only when reports can contain sensitive names. |
 | `--output DIRECTORY` | `reports-YYYYMMDD-HHMMSS` | Save all reports in a new directory. Choose a path that does not already exist. |
 | `--ping-only` | Off | Send PING and exit without sampling keys or generating reports. |
 | `-h`, `--help` | Off | Show the script's options and exit. |
+
+### Memory reports
+
+With `--memory`, open `summary.md` or `redis_usecase_report.html` for the results. The same data is available in four CSV files.
+
+| File | Contents |
+|---|---|
+| `sample_memory_summary.csv` | Sampled count, measured count and average bytes per key, overall and by type |
+| `top_memory_keys.csv` | Largest measured keys across all types |
+| `largest_by_type.csv` | Largest measured key for each data type |
+| `key_size_distribution.csv` | Key counts and percentages by memory range |
+
+Rankings cover only the sample. Averages and percentages exclude keys without a memory measurement. If measured counts are lower than sampled counts, check `errors.log`. Key names are masked by default.

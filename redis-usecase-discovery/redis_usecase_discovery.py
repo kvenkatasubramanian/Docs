@@ -68,6 +68,7 @@ def classify(key,typ,t,rules):
 
 def inspect(c,keys,rules,rows,issues,lengths):
     replies = c.batch([(op,k) for k in keys for op in ('TYPE','TTL')])
+    accepted=[]
     pending = []
     for k,raw,t in zip(keys,replies[::2],replies[1::2]):
         for op,v in [('TYPE',raw),('TTL',t)]:
@@ -85,6 +86,7 @@ def inspect(c,keys,rules,rows,issues,lengths):
         if lengths and typ in LENGTH:
             pending.append(((LENGTH[typ],k),row))
         else:
+            accepted.append((k,typ,row[0],''))
             rows[row+('',)] += 1
     for ((cmd,k),row),v in zip(pending,c.batch([x for x,_ in pending])):
         if isinstance(v,Reply):
@@ -99,6 +101,46 @@ def inspect(c,keys,rules,rows,issues,lengths):
                 issues['missing_or_changed']+=1
                 continue
         rows[row+(v,)] += 1
+        accepted.append((k,row[3],row[0],v))
+    return accepted
+def measure(c,accepted,a,issues):
+    if not accepted or a.memory_blocked:
+        return
+    replies=c.batch([('MEMORY USAGE',k,'SAMPLES',5) for k,_,_,_ in accepted])
+    for (k,typ,marker,length),v in zip(accepted,replies):
+        if isinstance(v,Reply):
+            issues['MEMORY_USAGE_'+str(v)]+=1
+            a.memory_blocked=True
+            continue
+        if v is None:
+            issues['memory_key_missing']+=1
+            continue
+        ref=marker+' #'+hashlib.sha256(k).hexdigest()[:16]
+        if a.show_key_names:
+            ref=ascii(k.decode('utf-8','backslashreplace'))[1:-1]
+        a.measured.append((v,typ,ref,length))
+
+def add_metrics(tables,a,types):
+    measured=sorted(a.measured,reverse=True,key=lambda r:r[0])
+    by_type={t:[] for t in types}
+    bins=['Under 1 KiB','1 to <4 KiB','4 to <16 KiB','16 to <64 KiB','64 to <256 KiB','256 KiB to <1 MiB','1 MiB and above']
+    counts=[0]*len(bins)
+    for record in measured:
+        size,typ,ref,length=record
+        by_type[typ].append(record)
+        counts[sum(size>=limit*1024 for limit in (1,4,16,64,256,1024))]+=1
+    def stats(t,n,items):
+        sizes=[row[0] for row in items]
+        return [t,n,len(items),round(sum(sizes)/len(sizes),2) if sizes else 'N/A']
+    tables['sample_memory_summary']=(['type','sampled_keys','measured_keys','average_bytes'],
+        [stats('All',sum(types.values()),measured)]+[stats(t,types[t],items) for t,items in by_type.items()])
+    header=['memory_bytes','type','key_reference','string_bytes_or_entries']
+    tables['top_memory_keys']=(header,measured[:a.top])
+    tables['largest_by_type']=(header,[v[0] for v in by_type.values() if v])
+    tables['key_size_distribution']=(['memory_range','measured_keys','percent'],
+        [[label,n,round(100*n/len(measured),2)] for label,n in zip(bins,counts)] if measured else [])
+
+
 
 DEFAULT_RULES = {
  "Rate limiting":["ratelimit ratelimiter throttle quota","string hash zset","short"],
@@ -152,7 +194,9 @@ def sample(c,a,rules,rows,issues,meta):
             elif (digest := hashlib.sha256(k).digest()) not in seen:
                 seen.add(digest)
                 keys.append(k)
-        inspect(c,keys,rules,rows,issues,a.lengths)
+        accepted=inspect(c,keys,rules,rows,issues,a.lengths)
+        if a.memory:
+            measure(c,accepted,a,issues)
         progress(meta,sum(rows.values()),target,attempts)
         if sum(rows.values())<target:
             time.sleep(min(a.delay,max(0,c.end-time.monotonic())))
@@ -224,6 +268,12 @@ def markdown(out,tables,errors,planned,rules=DEFAULT_RULES):
           [[*row[:-1],str(row[-1])+'%'] for row in tables['usecase_analysis'][1]])
     for key,label in [('datatype_distribution','Data type'),('ttl_distribution','Remaining TTL')]:
         table(label+' distribution',['Database',label,'Keys'],tables[key][1])
+    if 'sample_memory_summary' in tables:
+        lines.extend(['## Sampled key memory','',
+            'Ranked by estimated memory in bytes. Averages and percentages exclude missing measurements. Check measured counts for coverage.',''])
+        for key in ('sample_memory_summary','top_memory_keys','largest_by_type','key_size_distribution'):
+            headers,data=tables[key]
+            table(key.replace('_',' ').title(),[h.replace('_',' ').capitalize() for h in headers],data)
     lines.extend(['## Observations and Recommendations',''])
     grouped={}
     for db,marker,typ,ttl,size,count,label,confidence in tables.get('key_patterns',([],[]))[1]:
@@ -301,9 +351,17 @@ def main():
     group.add_argument('--delay',type=float,default=.25,help='Seconds between batches (default 0.25)')
     group.add_argument('--max-duration',type=int,default=300,help='Sampling budget in seconds (default 300)')
     group.add_argument('--lengths',action='store_true',help='Include string sizes and collection lengths')
+    group.add_argument('--memory',action='store_true',help='Sample memory usage and lengths, including top keys')
+    group.add_argument('--top',type=int,default=10,help='Number of largest measured keys to report (default 10)')
+    group.add_argument('--show-key-names',action='store_true',help='Include sensitive key names in memory rankings')
     p.add_argument_group('Reporting').add_argument('--output',default='reports-'+time.strftime('%Y%m%d-%H%M%S'),help='New report directory')
     p.add_argument_group('Utilities').add_argument('--ping-only',action='store_true',help='Test connectivity without sampling or creating reports')
     a=p.parse_args()
+    if a.top<1 or (not a.memory and (a.show_key_names or a.top!=10)):
+        p.error('Use --memory with a positive --top or --show-key-names')
+    a.measured=[]
+    a.memory_blocked=False
+    a.lengths=a.lengths or a.memory
     if not a.host or not 1<=a.db_port<=65535 or bool(a.cert)!=bool(a.key):
         p.error('Specify --host or REDIS_HOST, a valid port and matching cert/key options.')
     if min(a.max_ops,a.max_duration,a.batch_size,a.sample_size)<1 or a.sample_size>5000 or a.batch_size>100 or not 0<=a.delay<=60:
@@ -363,6 +421,11 @@ def main():
     if sys.stderr.isatty() and '_last' in d:
         print(file=sys.stderr)
     print(ascii(name),status,total,'sampled',dict(issues),flush=True)
+    if a.memory:
+        add_metrics(tables,a,types)
+        if a.memory_blocked:
+            print('Memory checks stopped after a Redis error. See errors.log.',file=sys.stderr)
+            failed=True
     report(out,tables,errors)
     markdown(out,tables,errors,1,rules)
     if not a.ping_only: print(out)

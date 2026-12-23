@@ -98,6 +98,23 @@ In `summary.md`, each use case shows the sample count, sample share, confidence 
 
 For example, if two keys expire in 10 and 20 minutes and a third has no expiry, the average is 15 minutes. See `ttl_distribution.csv` for the full sample grouped by time remaining.
 
+### Confidence scoring
+
+The **Confidence Score** is the average of the key scores for one use case, out of 100. It measures how closely the keys match the rules. It is not a probability.
+
+| Evidence | Points | Rule |
+|---|---:|---|
+| Key name | 40 | First matching keyword rule wins. Without a recognized keyword, the key is Unknown and scores 0. |
+| Data type | 30 | The type matches the use case. A mismatch keeps the name-based guess at Low or below. |
+| Remaining TTL | 20 | OTP, locking and rate limiting require 0–600 seconds. Sessions, caching, authentication and idempotency require an expiry. Other rules accept any TTL. |
+| Supporting length | 10 | Requires a matching type and a qualifying length from `--lengths` or `--memory`. Missing measurements earn no bonus. |
+
+Length checks are hints. OTP strings qualify at 4–8 bytes, counter and rate-limit strings at 1–20 bytes, hashes at two or more fields, and lists, sets, sorted sets and streams at one or more entries. Other strings and JSON get no bonus. No values are read.
+
+**Confidence** uses the unrounded average. High starts at 90, Medium at 70, Low at 40 and Unknown is below 40. **Confidence Explanation** shows the evidence and lists mixed ratings when keys in the same group score in different bands. The CSV files retain the individual confidence bands.
+
+For example, 80 cache strings with expiry score 90 each. Another 20 without expiry score 70 each. The average is **86/100 (Medium)**. The explanation shows 80 High and 20 Medium.
+
 ### Memory reports
 
 Open `summary.md` for the six-section report. Use `--memory` to include memory statistics and rankings. The same data is available in four CSV files.

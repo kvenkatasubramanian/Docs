@@ -56,24 +56,68 @@ def bucket(t):
             return name
     return '24h+'
 
-def classify(key,typ,t,rules):
-    words = set(re.findall(rb'[a-z0-9]+',key[:256].lower()))
-    for label,(names,types,expiry) in rules.items():
+def confidence_band(score):
+    return 'High' if score>=90 else 'Medium' if score>=70 else 'Low' if score>=40 else 'Unknown'
+
+def classify(key,rules):
+    words=set(re.findall(rb'[a-z0-9]+',key[:256].lower()))
+    for label,(names,_,_) in rules.items():
         for name in names.split():
             if name.encode() in words:
-                match = typ in types.split()
-                fits = expiry=='any' or (expiry=='short' and 0<=t<=600) or (expiry=='expires' and t>=0)
-                return name+':{...}',label if match else 'Unknown',('Medium' if fits else 'Low') if match else 'Unknown'
-    return '{redacted}','Unknown','Unknown'
+                return name+':{...}',label
+    return '{redacted}','Unknown'
+
+def score_key(label,typ,seconds,length,rules,stats):
+    if label not in rules:
+        return 0
+    _,types,hint=rules[label]
+    match=typ in types.split()
+    fits=hint=='any' or (hint=='short' and 0<=seconds<=600) or (hint=='expires' and seconds>=0)
+    support=False
+    if match and isinstance(length,int):
+        stats['checked']+=1
+        if typ=='string':
+            if label=='OTP':
+                support=4<=length<=8
+            elif label in ('Counters','Rate limiting'):
+                support=1<=length<=20
+        elif typ=='hash':
+            support=length>=2
+        else:
+            support=length>=1
+    stats['type_ok']+=int(match)
+    stats['ttl_ok']+=int(fits)
+    stats['extra']+=int(support)
+    stats['long']+=int(hint=='short' and seconds>600)
+    return 40+30*match+20*fits+10*support
+
+def explain(label,stats,n,levels,rules):
+    if label not in rules:
+        return 'No recognized name marker. The use case is unknown.'
+    hint=rules[label][2]
+    ttl={'any':'any TTL accepted','short':'0–600 s remaining','expires':'expiry set'}[hint]
+    parts=['Name matched',f"type matched {stats['type_ok']}/{n}",f"{ttl} ({stats['ttl_ok']}/{n})"]
+    if stats['checked']:
+        parts.append(f"length bonus on {stats['extra']}/{n} keys")
+    else:
+        parts.append('no eligible length evidence')
+    if len(levels)>1:
+        parts.append('Mixed ratings ('+', '.join(f'{levels[l]} {l}' for l in ('High','Medium','Low') if levels[l])+')')
+    return '. '.join(parts)+'.'
 
 def inspect(c,keys,rules,rows,issues,lengths,ttl_stats):
     replies = c.batch([(op,k) for k in keys for op in ('TYPE','TTL')])
     accepted=[]
-    def record(row,seconds):
-        stats=ttl_stats.setdefault(row[1],Counter())
+    def record(k,row,seconds,length):
+        marker,label,typ,ttl=row
+        stats=ttl_stats.setdefault(label,Counter())
+        points=score_key(label,typ,seconds,length,rules,stats)
+        stats['points']+=points
         if seconds>=0:
             stats['expiring']+=1
             stats['seconds']+=seconds
+        accepted.append((k,typ,marker,length))
+        rows[(marker,label,confidence_band(points),typ,ttl,length)]+=1
     pending = []
     for k,raw,t in zip(keys,replies[::2],replies[1::2]):
         for op,v in [('TYPE',raw),('TTL',t)]:
@@ -87,13 +131,11 @@ def inspect(c,keys,rules,rows,issues,lengths,ttl_stats):
             typ='json'
         elif typ not in LENGTH:
             typ='other'
-        row = (*classify(k,typ,t,rules),typ,bucket(t))
+        row = (*classify(k,rules),typ,bucket(t))
         if lengths and typ in LENGTH:
             pending.append(((LENGTH[typ],k),row,t))
         else:
-            record(row,t)
-            accepted.append((k,typ,row[0],''))
-            rows[row+('',)] += 1
+            record(k,row,t,'')
     for ((cmd,k),row,t),v in zip(pending,c.batch([x for x,_,_ in pending])):
         if isinstance(v,Reply):
             issues[cmd+'_'+str(v)]+=1
@@ -103,12 +145,10 @@ def inspect(c,keys,rules,rows,issues,lengths,ttl_stats):
         elif v==0:
             # Missing keys can produce zero. Empty strings are also valid.
             check=c.one('TYPE',k)
-            if check!=row[3].encode():
+            if check!=row[2].encode():
                 issues['missing_or_changed']+=1
                 continue
-        record(row,t)
-        rows[row+(v,)] += 1
-        accepted.append((k,row[3],row[0],v))
+        record(k,row,t,v)
     return accepted
 def measure(c,accepted,a,issues):
     if not accepted or a.memory_blocked:
@@ -308,10 +348,12 @@ def markdown(out,tables,errors,ttl_stats,rules=DEFAULT_RULES):
         if exp:
             seconds=stats['seconds']/exp
             avg=f'{seconds:.2f} s' if seconds<60 else f'{seconds/60:.2f} min'
-        confidence=', '.join(levels) if len(levels)==1 else ', '.join(f'{l} ({n})' for l,n in levels.items())
-        analysis.append([label,k,share(k),exp,k-exp,avg,confidence])
-    table(['Use case','Keys','Sample share','With TTL','Without TTL','Avg. remaining TTL','Confidence'],analysis)
+        score=stats['points']/k
+        explanation=explain(label,stats,k,levels,rules)
+        analysis.append([label,k,share(k),exp,k-exp,avg,confidence_band(score),f'{score:.2f}',explanation])
+    table(['Use case','Keys','Sample share','With TTL','Without TTL','Avg. remaining TTL','Confidence','Confidence Score','Confidence Explanation'],analysis)
     if analysis:
+        lines.extend(['Scores are average rule points out of 100, not probabilities. Mixed ratings show the per-key breakdown.',''])
         lines.extend(['Average remaining TTL includes only keys with an expiry. N/A means none had an expiry.',''])
     section(3,'Data Type and Memory Analysis')
     headers=['Data type','Keys','Sample share']
@@ -366,8 +408,12 @@ def markdown(out,tables,errors,ttl_stats,rules=DEFAULT_RULES):
         hint=rules.get(label,('', '', 'any'))[2]
         if hint!='any' and ttl=='no expiry':
             missing[label]+=k
-        elif hint=='short' and confidence=='Low':
-            long[label]+=k
+    for label,stats in ttl_stats.items():
+        if stats['long']:
+            long[label]=stats['long']
+        mismatches=counts[label]-stats['type_ok']
+        if mismatches>0:
+            notes.append(f'{label} — {mismatches} keys matched by name have unexpected data types. Confirm their purpose.')
     advice={
         'Locking':'Check that a failed worker cannot leave a lock indefinitely. Review lease expiry and owner-safe release.',
         'Caching':'Confirm how stale entries are invalidated and how cache growth is bounded.',
